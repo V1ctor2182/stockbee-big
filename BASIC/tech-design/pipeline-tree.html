@@ -1,0 +1,732 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Stockbee Data Pipeline</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+    background: #0f172a;
+    color: #e2e8f0;
+    padding: 32px 20px;
+    overflow-x: auto;
+  }
+
+  h1 { font-size: 20px; font-weight: 700; color: #f8fafc; text-align: center; }
+  .subtitle { color: #64748b; font-size: 12px; text-align: center; margin-bottom: 20px; }
+
+  .legend {
+    display: flex; gap: 14px; justify-content: center; margin-bottom: 28px; flex-wrap: wrap;
+  }
+  .legend-item { display: flex; align-items: center; gap: 5px; font-size: 11px; color: #94a3b8; }
+  .legend-dot { width: 10px; height: 10px; border-radius: 2px; }
+
+  /* ── Layered diagram (SVG overlay) ── */
+  .canvas {
+    position: relative; margin: 0 auto;
+    display: flex; flex-direction: column; align-items: stretch; gap: 36px;
+    max-width: 1700px;
+  }
+
+  .layer {
+    display: flex; justify-content: center; gap: 10px; flex-wrap: nowrap;
+    position: relative; z-index: 2;
+  }
+
+  .layer-label {
+    position: absolute; left: 0; top: 50%; transform: translateY(-50%);
+    font-size: 10px; color: #475569; font-weight: 700; letter-spacing: 2px;
+    writing-mode: vertical-rl; text-orientation: mixed;
+  }
+
+  /* SVG connector layer */
+  svg.wires {
+    position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+    pointer-events: none; z-index: 1;
+  }
+
+  /* ── Nodes ── */
+  .n {
+    display: inline-flex; flex-direction: column; align-items: center;
+    padding: 6px 10px; border-radius: 6px; font-size: 11px;
+    line-height: 1.3; border: 1.5px solid transparent;
+    text-align: center; min-width: 95px; max-width: 160px;
+    background: #1e293b; border-color: #475569;
+    position: relative; z-index: 2;
+  }
+
+  .n-src { background: #064e3b; border-color: #059669; font-weight: 600; }
+  .n-store { background: #1e1b4b; border-color: #6366f1; }
+  .n-mdl { background: #451a03; border-color: #d97706; }
+
+  .n-feat-mc { background: rgba(59,130,246,0.15); border-color: #3b82f6; }
+  .n-feat-fc { background: rgba(245,158,11,0.15); border-color: #f59e0b; }
+  .n-feat-both { background: rgba(16,185,129,0.15); border-color: #10b981; }
+  .n-feat-tr { background: rgba(139,92,246,0.15); border-color: #8b5cf6; }
+
+  .n-decision {
+    padding: 12px 20px; font-size: 14px; font-weight: 700;
+    min-width: 180px; max-width: 260px;
+    box-shadow: 0 0 20px rgba(0,0,0,0.4);
+  }
+  .n-mc-core {
+    background: #1e3a8a; border-color: #3b82f6; color: #fff;
+  }
+  .n-fc-core {
+    background: #78350f; border-color: #f59e0b; color: #fff;
+  }
+  .n-tr-core {
+    background: #4c1d95; border-color: #8b5cf6; color: #fff;
+  }
+
+  .n-out {
+    padding: 10px 16px; font-size: 13px; font-weight: 700;
+    background: #0f172a; border: 2px solid #94a3b8; color: #f8fafc;
+    min-width: 200px;
+  }
+
+  .d { color: #94a3b8; font-size: 9px; display: block; margin-top: 2px; font-weight: 400; }
+  .icon { font-size: 13px; }
+
+  .n-shared { border-style: dashed; }
+
+  /* Data type indicator — left stripe */
+  .n { position: relative; overflow: hidden; }
+  .n::before {
+    content: '';
+    position: absolute; left: 0; top: 0; bottom: 0;
+    width: 4px;
+  }
+  .n.dt-num::before { background: #06b6d4; }          /* cyan = 数字 */
+  .n.dt-sem::before { background: #ec4899; }          /* pink = 语义 */
+  .n.dt-mix::before {
+    background: linear-gradient(180deg, #ec4899 0%, #ec4899 50%, #06b6d4 50%, #06b6d4 100%);
+  }                                                    /* half/half = 混合 */
+  .n.dt-struct::before { background: #84cc16; }       /* green = 结构/图 */
+
+  /* Completion status badge */
+  .n.done::after {
+    content: '✓';
+    position: absolute; top: -6px; right: -6px;
+    width: 16px; height: 16px; border-radius: 50%;
+    background: #10b981; color: #fff;
+    font-size: 10px; font-weight: 800;
+    display: flex; align-items: center; justify-content: center;
+    border: 2px solid #0f172a;
+    z-index: 3;
+  }
+  .n.done {
+    box-shadow: 0 0 0 1px rgba(16,185,129,0.4);
+  }
+
+  /* Interactive states */
+  .n { cursor: pointer; transition: all 0.2s; }
+  .n:hover { transform: translateY(-1px); box-shadow: 0 0 12px rgba(255,255,255,0.15); }
+
+  body.has-selection .n { opacity: 0.25; }
+  body.has-selection .n.hl { opacity: 1; box-shadow: 0 0 14px currentColor; }
+  body.has-selection .n.hl-root {
+    opacity: 1;
+    outline: 2px solid #fbbf24;
+    outline-offset: 2px;
+  }
+
+  body.has-selection svg.wires path { opacity: 0.08 !important; }
+  body.has-selection svg.wires path.hl { opacity: 0.95 !important; stroke-width: 2.2 !important; }
+
+  .reset-btn {
+    position: fixed; top: 16px; right: 16px;
+    padding: 6px 12px; font-size: 11px; font-weight: 600;
+    background: #1e293b; color: #e2e8f0; border: 1px solid #475569;
+    border-radius: 6px; cursor: pointer; z-index: 10;
+    display: none;
+  }
+  body.has-selection .reset-btn { display: block; }
+  .reset-btn:hover { background: #334155; }
+
+  .mode-toggle {
+    display: flex; gap: 6px; justify-content: center; margin-bottom: 16px;
+    font-size: 11px;
+  }
+  .mode-btn {
+    padding: 4px 10px; border-radius: 4px; cursor: pointer;
+    background: #1e293b; color: #94a3b8; border: 1px solid #334155;
+    font-size: 11px; font-weight: 500;
+  }
+  .mode-btn.active { background: #475569; color: #f8fafc; border-color: #64748b; }
+
+  /* MVP scope filter */
+  .scope-toggle {
+    display: flex; gap: 0; justify-content: center; margin-bottom: 14px;
+    background: #1e293b; padding: 3px; border-radius: 8px;
+    width: fit-content; margin-left: auto; margin-right: auto;
+    border: 1px solid #334155;
+  }
+  .scope-btn {
+    padding: 6px 16px; border-radius: 6px; cursor: pointer;
+    font-size: 12px; font-weight: 600; color: #94a3b8;
+    transition: all 0.15s;
+  }
+  .scope-btn.active {
+    background: #0ea5e9; color: #fff;
+  }
+  .scope-btn:not(.active):hover { color: #e2e8f0; }
+
+  body.mvp-only .n[data-mvp="false"] {
+    display: none !important;
+  }
+  body.mvp-only svg.wires path.phase2-wire {
+    display: none !important;
+  }
+  body.mvp-only .n-decision.n-fc-core,
+  body.mvp-only .n-out[id="out-fc"],
+  body.mvp-only .n-out[id="out-guard"] {
+    display: none !important;
+  }
+
+  /* Room info panel */
+  .room-panel {
+    position: fixed; top: 80px; right: 20px;
+    width: 320px; padding: 16px 18px;
+    background: #1e293b; border: 1px solid #475569;
+    border-radius: 10px;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+    z-index: 100;
+    display: none;
+    font-size: 12px; line-height: 1.6;
+  }
+  .room-panel.show { display: block; }
+  .room-panel .close-x {
+    position: absolute; top: 8px; right: 10px;
+    cursor: pointer; color: #64748b; font-size: 16px;
+  }
+  .room-panel .close-x:hover { color: #e2e8f0; }
+  .room-panel h3 {
+    font-size: 14px; margin-bottom: 4px; color: #f8fafc;
+    padding-right: 20px;
+  }
+  .room-panel .rp-desc {
+    color: #94a3b8; font-size: 11px; margin-bottom: 10px;
+  }
+  .room-panel .rp-row {
+    display: flex; gap: 8px; align-items: flex-start;
+    padding: 4px 0;
+  }
+  .room-panel .rp-label {
+    color: #64748b; font-size: 10px; font-weight: 700;
+    letter-spacing: 0.5px; min-width: 60px; padding-top: 2px;
+  }
+  .room-panel .rp-val {
+    color: #e2e8f0; flex: 1;
+  }
+  .room-panel .rp-room {
+    font-family: 'SF Mono', Menlo, Monaco, monospace;
+    background: #0f172a; padding: 2px 6px; border-radius: 4px;
+    font-size: 11px; color: #a5b4fc;
+    display: inline-block;
+  }
+  .room-panel .rp-status {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 8px; border-radius: 10px; font-size: 10px;
+    font-weight: 700; letter-spacing: 0.5px;
+  }
+  .room-panel .rp-status.done {
+    background: rgba(16,185,129,0.2); color: #6ee7b7;
+  }
+  .room-panel .rp-status.planning {
+    background: rgba(251,146,60,0.2); color: #fdba74;
+  }
+  .room-panel .rp-status.phase2 {
+    background: rgba(139,92,246,0.2); color: #c4b5fd;
+  }
+
+  .badges { display: flex; gap: 3px; margin-top: 3px; }
+  .b { font-size: 8px; font-weight: 800; padding: 1px 4px; border-radius: 2px; }
+  .b-mc { background: #3b82f6; color: #fff; }
+  .b-fc { background: #f59e0b; color: #000; }
+  .b-tr { background: #8b5cf6; color: #fff; }
+
+  .interact {
+    margin-top: 28px; padding: 14px 20px;
+    background: #1e293b; border-radius: 8px; border: 1px solid #334155;
+    max-width: 720px; margin-left: auto; margin-right: auto;
+  }
+  .interact h2 { font-size: 13px; margin-bottom: 8px; color: #f8fafc; }
+  .interact ul { list-style: none; padding: 0; }
+  .interact li { padding: 3px 0; font-size: 12px; color: #cbd5e1; }
+  .interact li::before { content: '→ '; color: #64748b; }
+  .warn { color: #fca5a5; font-weight: 600; }
+</style>
+</head>
+<body>
+
+<button class="reset-btn" id="reset-btn">✕ 取消高亮</button>
+
+<div class="room-panel" id="room-panel">
+  <div class="close-x" id="rp-close">✕</div>
+  <h3 id="rp-title">—</h3>
+  <div class="rp-desc" id="rp-desc">—</div>
+  <div class="rp-row"><div class="rp-label">状态</div><div class="rp-val" id="rp-status-wrap"></div></div>
+  <div class="rp-row"><div class="rp-label">Sprint</div><div class="rp-val" id="rp-sprint">—</div></div>
+  <div class="rp-row"><div class="rp-label">Room</div><div class="rp-val"><span class="rp-room" id="rp-room">—</span></div></div>
+  <div class="rp-row"><div class="rp-label">说明</div><div class="rp-val" id="rp-notes">—</div></div>
+</div>
+
+<h1>Stockbee Data Pipeline</h1>
+<p class="subtitle">点击任一节点 → 高亮完整上下游链路 (上游来源 + 下游影响)</p>
+
+<div class="scope-toggle">
+  <div class="scope-btn active" data-scope="all">完整架构 (MVP + Phase 2)</div>
+  <div class="scope-btn" data-scope="mvp">仅 MVP — 完整交易流程</div>
+</div>
+
+<div class="mode-toggle">
+  <span class="mode-btn active" data-mode="both">上下游全部</span>
+  <span class="mode-btn" data-mode="up">仅上游 (来源)</span>
+  <span class="mode-btn" data-mode="down">仅下游 (影响)</span>
+</div>
+
+<div class="legend">
+  <div class="legend-item"><div class="legend-dot" style="background:#059669"></div>数据源</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#6366f1"></div>存储</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#d97706"></div>模型</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#3b82f6"></div>MC 特征</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#f59e0b"></div>FC 特征</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#10b981"></div>MC+FC 共享</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#8b5cf6"></div>训练</div>
+  <div class="legend-item" style="margin-left:16px; border-left:1px solid #334155; padding-left:16px">
+    <div class="legend-dot" style="background:#06b6d4"></div>🔢 数字数据
+  </div>
+  <div class="legend-item"><div class="legend-dot" style="background:#ec4899"></div>💬 语义数据</div>
+  <div class="legend-item"><div class="legend-dot" style="background:linear-gradient(180deg,#ec4899 50%,#06b6d4 50%)"></div>🔀 混合</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#84cc16"></div>🕸 结构/图</div>
+  <div class="legend-item" style="margin-left:16px; border-left:1px solid #334155; padding-left:16px">
+    <div class="legend-dot" style="background:#10b981"></div>✓ 已完成
+  </div>
+</div>
+
+<div class="canvas" id="canvas">
+  <svg class="wires" id="wires"></svg>
+
+  <!-- LAYER 1: Data Sources -->
+  <div class="layer" data-label="L1 数据源">
+    <div class="n n-src dt-num done" data-mvp="true" id="src-ohlcv" title="Sprint 1 / 01-stock-data">🔢 📊 Alpaca OHLCV<span class="d">价格数字</span></div>
+    <div class="n n-src dt-mix done" data-mvp="true" id="src-univ" title="Sprint 1 / 01-stock-data">🔀 🏛️ 股票池元数据<span class="d">Alpaca 可交易 + Polygon 分类</span></div>
+    <div class="n n-src dt-num" data-mvp="true" id="src-poly" title="待 Sprint 1 / 04-factor-storage">🔢 📈 财报数据<span class="d">Polygon 财务 / Yahoo 备选</span></div>
+    <div class="n n-src dt-sem" data-mvp="true" id="src-sec" title="待后续 sprint">💬 🏦 SEC EDGAR<span class="d">10-K/Q 全文</span></div>
+    <div class="n n-src dt-sem done" data-mvp="true" id="src-news" title="Sprint 1 / 02-news-data">💬 📰 NewsAPI + Perplexity<span class="d">+ Nasdaq RSS 文本</span></div>
+    <div class="n n-src dt-num done" data-mvp="true" id="src-fred" title="Sprint 1 / 03-macro-data + Sprint 2 / 01-macro-sources">🔢 🏛️ FRED API<span class="d">19指标时序</span></div>
+    <div class="n n-src dt-mix" data-mvp="false" id="src-poly2">🔀 🎰 Polymarket<span class="d">事件名 + 概率</span></div>
+    <div class="n n-src dt-mix" data-mvp="true" id="src-pos">🔀 💼 当前持仓<span class="d">ticker + 权重</span></div>
+    <div class="n n-src dt-mix" data-mvp="true" id="src-trades">🔀 📋 交易记录<span class="d">order + signal</span></div>
+  </div>
+
+  <!-- LAYER 2: Processing / Models -->
+  <div class="layer" data-label="L2 处理 / 模型">
+    <div class="n n-store dt-num" data-mvp="true" id="p-alpha" title="待 Sprint 2 / 04-alpha-mining">🔢 ⚙️ 提取量价信号<span class="d">趋势·动量·波动</span></div>
+    <div class="n dt-sem done" data-mvp="true" id="p-funnel" title="Sprint 1 / 01-stock-data">💬 🔽 收缩选股池<span class="d">避免幸存者偏差</span></div>
+    <div class="n n-store dt-num" data-mvp="true" id="p-fund" title="待 Sprint 1 / 04-factor-storage">🔢 💾 留存基本面<span class="d">评估公司质量</span></div>
+    <div class="n n-mdl dt-mix" data-mvp="true" id="p-sec" title="待后续 sprint">🔀 🤖 读懂财报<span class="d">从长文本抽关键数字</span></div>
+    <div class="n dt-sem done" data-mvp="true" id="p-g1" title="Sprint 1 / 02-news-data (m2)">💬 🔽 新闻去噪<span class="d">只留相关的</span></div>
+    <div class="n n-mdl dt-mix done" data-mvp="true" id="p-g2" title="Sprint 1 / 02-news-data (m3 FinBERT)">🔀 🧠 新闻定性<span class="d">算情绪+主题+紧急度</span></div>
+    <div class="n n-mdl dt-mix done" data-mvp="true" id="p-g3" title="Sprint 1 / 02-news-data (m4 Haiku)">🔀 🤖 深读高价值新闻<span class="d">估算对持仓影响</span></div>
+    <div class="n n-mdl dt-num" data-mvp="true" id="p-lgbm" title="待 Sprint 2 / 02-small-models">🔢 🧪 LightGBM 预测<span class="d">算每只股未来收益</span></div>
+    <div class="n n-mdl dt-num" data-mvp="true" id="p-xgb" title="待 Sprint 3 / 01-multi-factor-fusion">🔢 🧪 XGBoost 融合<span class="d">把各类分数合一</span></div>
+    <div class="n n-store dt-struct" data-mvp="true" id="p-cgraph" title="待 Sprint 3 / 06-knowledge-graph">🕸 🕸️ 公司关系图<span class="d">事件能传染同行</span></div>
+    <div class="n dt-num done" data-mvp="true" id="p-zscore" title="Sprint 2 / 02-macro-scoring">🔢 📐 宏观指标归一化<span class="d">让不同指标可比</span></div>
+    <div class="n n-mdl dt-num done" data-mvp="true" id="p-tilt" title="Sprint 2 / 03-sector-tilts">🔢 ⚙️ 宏观→行业<span class="d">看宏观环境偏哪些行业</span></div>
+    <div class="n n-store dt-struct" data-mvp="true" id="p-mgraph" title="待 Sprint 3 / 06-knowledge-graph">🕸 🕸️ 宏观因果图<span class="d">一个指标动, 带动下游</span></div>
+    <div class="n dt-num" data-mvp="false" id="p-delta">🔢 📐 概率突变<span class="d">市场预期是否反转</span></div>
+    <div class="n dt-num" data-mvp="false" id="p-3sig">🔢 ⚡ 极端价格捕捉<span class="d">跌太猛直接救仓</span></div>
+  </div>
+
+  <!-- LAYER 3: Features -->
+  <div class="layer" data-label="L3 特征">
+    <div class="n n-feat-mc dt-num" data-mvp="true" id="f-tech">🔢 技术面分数<span class="d">走势强弱</span> <span class="badges"><span class="b b-mc">MC</span><span class="b b-tr">TR</span></span></div>
+    <div class="n n-feat-mc dt-num" data-mvp="true" id="f-pred">🔢 收益预测<span class="d">未来 5 日涨跌</span> <span class="badges"><span class="b b-mc">MC</span></span></div>
+    <div class="n n-feat-mc dt-num" data-mvp="true" id="f-composite">🔢 综合评分<span class="d">融合所有因子</span> <span class="badges"><span class="b b-mc">MC</span></span></div>
+    <div class="n n-feat-both dt-sem done" data-mvp="true" id="f-u100" title="Sprint 1 / 01-stock-data">💬 候选股清单<span class="d">值得考虑的 100 只</span> <span class="badges"><span class="b b-mc">MC</span><span class="b b-fc">FC</span></span></div>
+    <div class="n n-feat-mc dt-num" data-mvp="true" id="f-fund">🔢 基本面分数<span class="d">公司质量</span> <span class="badges"><span class="b b-mc">MC</span></span></div>
+    <div class="n n-feat-both dt-num" data-mvp="true" id="f-sec">🔢 财报关键数字<span class="d">营收 利润 现金流</span> <span class="badges"><span class="b b-mc">MC</span><span class="b b-fc">FC</span></span></div>
+    <div class="n n-feat-fc dt-num" data-mvp="false" id="f-signal">🔢 事件分级<span class="d">要不要立刻动手</span> <span class="badges"><span class="b b-fc">FC</span></span></div>
+    <div class="n n-feat-both dt-num" data-mvp="true" id="f-prop">🔢 关联传染分数<span class="d">某股动, 同行跟着动</span> <span class="badges"><span class="b b-mc">MC</span><span class="b b-fc">FC</span></span></div>
+    <div class="n n-feat-mc dt-num done" data-mvp="true" id="f-news" title="Sprint 1 / 02-news-data">🔢 本周情绪温度<span class="d">整体偏多/偏空</span> <span class="badges"><span class="b b-mc">MC</span></span></div>
+    <div class="n n-feat-mc dt-num done" data-mvp="true" id="f-tilt" title="Sprint 2 / 03-sector-tilts">🔢 行业偏好<span class="d">多加/少加哪些板块</span> <span class="badges"><span class="b b-mc">MC</span></span></div>
+    <div class="n n-feat-mc dt-sem done" data-mvp="true" id="f-cycle" title="Sprint 2 / 02-macro-scoring">💬 经济所处阶段<span class="d">扩张/过热/衰退...</span> <span class="badges"><span class="b b-mc">MC</span></span></div>
+    <div class="n n-feat-mc dt-num" data-mvp="false" id="f-proba">🔢 市场预期变化<span class="d">突然转向要注意</span> <span class="badges"><span class="b b-mc">MC</span></span></div>
+    <div class="n n-feat-both dt-mix" data-mvp="true" id="f-pos">🔀 当前仓位<span class="d">我现在持有什么</span> <span class="badges"><span class="b b-mc">MC</span><span class="b b-fc">FC</span></span></div>
+    <div class="n n-feat-fc dt-num" data-mvp="false" id="f-price">🔢 实时盯盘<span class="d">持仓价格异动</span> <span class="badges"><span class="b b-fc">FC</span></span></div>
+    <div class="n n-feat-fc dt-num" data-mvp="false" id="f-guard">🔢 止损信号<span class="d">跌太猛就跑</span> <span class="badges"><span class="b b-fc">FC</span></span></div>
+    <div class="n n-feat-tr dt-num" data-mvp="true" id="f-reward">🔢 实盘反馈<span class="d">让模型越学越准</span> <span class="badges"><span class="b b-tr">TR</span></span></div>
+  </div>
+
+  <!-- LAYER 4: RL Inference (from trained weights) -->
+  <div class="layer" data-label="L4 RL 推理">
+    <div class="n n-mdl dt-num" data-mvp="true" id="rl-dqn">🔢 🧬 AI 挑股<span class="d">从 100 里选 8</span></div>
+    <div class="n n-mdl dt-num" data-mvp="true" id="rl-ppo">🔢 🧬 AI 分配仓位<span class="d">每只买多少</span></div>
+    <div class="n n-mdl dt-num" data-mvp="false" id="rl-exit">🔢 🧬 AI 决定卖点<span class="d">啥时候该了结</span></div>
+    <div class="n n-tr-core dt-num" data-mvp="true" id="tr-core" style="font-size:13px">🔢 🟣 每周自我升级<span class="d" style="color:#cbd5e1">用新数据重练模型</span></div>
+  </div>
+
+  <!-- LAYER 5: Decision LLM (CONVERGENCE POINT) -->
+  <div class="layer" data-label="L5 决策 LLM">
+    <div class="n n-decision n-mc-core dt-mix" data-mvp="true" id="dec-mc">
+      🔀 🔵 周度决策大脑
+      <span class="d" style="color:#dbeafe">每周五盘后<br>综合判断调整组合</span>
+    </div>
+    <div class="n n-decision n-fc-core dt-mix" data-mvp="false" id="dec-fc">
+      🔀 🟡 临场反应大脑
+      <span class="d" style="color:#fef3c7">突发新闻/价格<br>快速买卖应对</span>
+    </div>
+  </div>
+
+  <!-- LAYER 6: Output -->
+  <div class="layer" data-label="L6 输出">
+    <div class="n n-out dt-mix" data-mvp="true" id="out-mc">
+      🔀 📦 周度新组合<br>
+      <span style="font-size:11px; font-weight:400">买什么 + 各占多少 + 为什么</span>
+      <span class="d">Victor 审批后周一开盘执行</span>
+    </div>
+    <div class="n n-out dt-mix" data-mvp="false" id="out-fc">
+      🔀 ⚡ 临场加减仓<br>
+      <span style="font-size:11px; font-weight:400">买/卖/调整, 单笔小额</span>
+      <span class="d">大事件自动, 中事件先审批</span>
+    </div>
+    <div class="n n-out dt-sem" data-mvp="false" id="out-guard" style="border-color:#ef4444; color:#fca5a5">
+      💬 🚨 紧急止损<br>
+      <span style="font-size:11px; font-weight:400">跌太猛立即跑, 不等人</span>
+    </div>
+  </div>
+</div>
+
+<div class="interact">
+  <h2>MC ↔ FC 交互</h2>
+  <ul>
+    <li>FC 新仓被 MC 选中 → 并入 MC, TTL/target/stop 取消</li>
+    <li>FC 新仓未被选中 → 按 FC 退出策略 (TTL 3天 / target-stop)</li>
+    <li>FC 调仓 MC 持仓 → MC 下周重算归位</li>
+    <li class="warn">⚠ 3σ 防守 → 立即平仓 (优先级最高, 覆盖一切)</li>
+  </ul>
+</div>
+
+<script>
+// Connections: [from-id, to-id, color?]
+const WIRES = [
+  // Source → L2
+  ['src-ohlcv', 'p-alpha', '#059669'],
+  ['src-ohlcv', 'p-3sig', '#059669'],
+  ['src-univ', 'p-funnel', '#059669'],
+  ['src-poly', 'p-fund', '#059669'],
+  ['src-sec', 'p-sec', '#059669'],
+  ['src-news', 'p-g1', '#059669'],
+  ['src-fred', 'p-zscore', '#059669'],
+  ['src-fred', 'p-tilt', '#059669'],
+  ['src-fred', 'p-mgraph', '#059669'],
+  ['src-poly2', 'p-delta', '#059669'],
+  // L2 internal
+  ['p-g1', 'p-g2', '#64748b'],
+  ['p-g2', 'p-g3', '#64748b'],
+  ['p-g2', 'p-cgraph', '#64748b'],
+  ['p-zscore', 'p-tilt', '#64748b'],
+  // L2 → L3 features
+  ['p-alpha', 'f-tech', '#3b82f6'],
+  ['p-funnel', 'f-u100', '#10b981'],
+  ['p-fund', 'f-fund', '#3b82f6'],
+  ['p-sec', 'f-sec', '#10b981'],
+  ['p-g2', 'f-signal', '#f59e0b'],
+  ['p-g3', 'f-signal', '#f59e0b'],
+  ['p-g1', 'f-news', '#3b82f6'],
+  ['p-cgraph', 'f-prop', '#10b981'],
+  ['p-tilt', 'f-tilt', '#3b82f6'],
+  ['p-zscore', 'f-cycle', '#3b82f6'],
+  ['p-mgraph', 'f-tilt', '#3b82f6'],
+  ['p-delta', 'f-proba', '#3b82f6'],
+  ['src-pos', 'f-pos', '#10b981'],
+  ['p-3sig', 'f-guard', '#f59e0b'],
+  ['src-ohlcv', 'f-price', '#f59e0b'],
+  ['src-trades', 'f-reward', '#8b5cf6'],
+  // Small models: LightGBM (returns) + XGBoost (fusion)
+  ['p-alpha', 'p-lgbm', '#64748b'],
+  ['p-fund', 'p-lgbm', '#64748b'],
+  ['p-lgbm', 'f-pred', '#3b82f6'],
+  ['f-tech', 'p-xgb', '#64748b'],
+  ['f-fund', 'p-xgb', '#64748b'],
+  ['f-news', 'p-xgb', '#64748b'],
+  ['f-tilt', 'p-xgb', '#64748b'],
+  ['f-prop', 'p-xgb', '#64748b'],
+  ['f-pred', 'p-xgb', '#64748b'],
+  ['p-xgb', 'f-composite', '#3b82f6'],
+  // L3 → L4 (RL uses composite score primarily)
+  ['f-composite', 'rl-dqn', '#d97706'],
+  ['f-u100', 'rl-dqn', '#d97706'],
+  ['f-composite', 'rl-ppo', '#d97706'],
+  ['f-tilt', 'rl-ppo', '#d97706'],
+  ['f-signal', 'rl-exit', '#d97706'],
+  ['f-news', 'rl-exit', '#d97706'],
+  ['f-reward', 'tr-core', '#8b5cf6'],
+  ['tr-core', 'rl-dqn', '#8b5cf6'],
+  ['tr-core', 'rl-ppo', '#8b5cf6'],
+  ['tr-core', 'rl-exit', '#8b5cf6'],
+  // L3 + L4 → L5 MC Decision LLM
+  ['rl-dqn', 'dec-mc', '#3b82f6'],
+  ['rl-ppo', 'dec-mc', '#3b82f6'],
+  ['f-composite', 'dec-mc', '#3b82f6'],
+  ['f-pred', 'dec-mc', '#3b82f6'],
+  ['f-u100', 'dec-mc', '#3b82f6'],
+  ['f-cycle', 'dec-mc', '#3b82f6'],
+  ['f-proba', 'dec-mc', '#3b82f6'],
+  ['f-sec', 'dec-mc', '#3b82f6'],
+  ['f-pos', 'dec-mc', '#3b82f6'],
+  // L3 + L4 → L5 FC Decision LLM
+  ['f-signal', 'dec-fc', '#f59e0b'],
+  ['f-sec', 'dec-fc', '#f59e0b'],
+  ['f-u100', 'dec-fc', '#f59e0b'],
+  ['f-prop', 'dec-fc', '#f59e0b'],
+  ['f-price', 'dec-fc', '#f59e0b'],
+  ['f-pos', 'dec-fc', '#f59e0b'],
+  ['rl-exit', 'dec-fc', '#f59e0b'],
+  // L5 → L6
+  ['dec-mc', 'out-mc', '#3b82f6'],
+  ['dec-fc', 'out-fc', '#f59e0b'],
+  ['f-guard', 'out-guard', '#ef4444'],
+];
+
+function drawWires() {
+  const svg = document.getElementById('wires');
+  const canvas = document.getElementById('canvas');
+  const rect = canvas.getBoundingClientRect();
+  svg.setAttribute('width', rect.width);
+  svg.setAttribute('height', rect.height);
+  svg.innerHTML = '';
+
+  WIRES.forEach(([from, to, color = '#475569']) => {
+    const a = document.getElementById(from);
+    const b = document.getElementById(to);
+    if (!a || !b) return;
+    // Hide wire if either endpoint is hidden by MVP filter
+    const aVisible = a.offsetParent !== null;
+    const bVisible = b.offsetParent !== null;
+    if (!aVisible || !bVisible) return;
+    const ar = a.getBoundingClientRect();
+    const br = b.getBoundingClientRect();
+    const x1 = ar.left + ar.width / 2 - rect.left;
+    const y1 = ar.bottom - rect.top;
+    const x2 = br.left + br.width / 2 - rect.left;
+    const y2 = br.top - rect.top;
+    const midY = (y1 + y2) / 2;
+    const path = `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`;
+    const el = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    el.setAttribute('d', path);
+    el.setAttribute('stroke', color);
+    el.setAttribute('stroke-width', '1');
+    el.setAttribute('fill', 'none');
+    el.setAttribute('opacity', '0.55');
+    el.dataset.from = from;
+    el.dataset.to = to;
+    svg.appendChild(el);
+  });
+}
+
+// ── MVP scope toggle ──
+document.querySelectorAll('.scope-btn').forEach(b => {
+  b.addEventListener('click', () => {
+    document.querySelectorAll('.scope-btn').forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    if (b.dataset.scope === 'mvp') {
+      document.body.classList.add('mvp-only');
+    } else {
+      document.body.classList.remove('mvp-only');
+    }
+    selectedId = null;
+    applyHighlight();
+    requestAnimationFrame(drawWires);
+  });
+});
+
+// ── Interactive highlighting ──
+const upstream = {}, downstream = {};
+WIRES.forEach(([f, t]) => {
+  (downstream[f] = downstream[f] || []).push(t);
+  (upstream[t] = upstream[t] || []).push(f);
+});
+
+function walk(id, dir, visited) {
+  const map = dir === 'up' ? upstream : downstream;
+  (map[id] || []).forEach(n => {
+    if (visited.has(n)) return;
+    visited.add(n);
+    walk(n, dir, visited);
+  });
+}
+
+let mode = 'both';
+let selectedId = null;
+
+function applyHighlight() {
+  document.body.classList.remove('has-selection');
+  document.querySelectorAll('.n').forEach(n => n.classList.remove('hl', 'hl-root'));
+  document.querySelectorAll('svg.wires path').forEach(p => p.classList.remove('hl'));
+
+  if (!selectedId) return;
+
+  const nodes = new Set([selectedId]);
+  if (mode === 'up' || mode === 'both') walk(selectedId, 'up', nodes);
+  if (mode === 'down' || mode === 'both') walk(selectedId, 'down', nodes);
+
+  document.body.classList.add('has-selection');
+  nodes.forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.classList.add(id === selectedId ? 'hl-root' : 'hl');
+    if (id === selectedId && el) el.classList.add('hl');
+  });
+
+  document.querySelectorAll('svg.wires path').forEach(p => {
+    if (nodes.has(p.dataset.from) && nodes.has(p.dataset.to)) {
+      p.classList.add('hl');
+    }
+  });
+}
+
+// ── Room metadata map ──
+const ROOM_MAP = {
+  // L1 sources
+  'src-ohlcv':  { sprint: 'Sprint 1 — 数据基座', room: '01-data-architecture/01-stock-data', status: 'done',     notes: 'Alpaca REST 日线同步, Parquet 列存' },
+  'src-univ':   { sprint: 'Sprint 1 — 数据基座', room: '01-data-architecture/01-stock-data', status: 'done',     notes: '合并数据源: Alpaca /v2/assets (tradable + shortable) + Polygon /v3/reference/tickers (sector + market_cap + industry). 8000 只全美股进入 SQLite broad_universe, 供四层漏斗筛选' },
+  'src-poly':   { sprint: 'Sprint 1 — 数据基座', room: '01-data-architecture/04-factor-storage', status: 'planning', notes: 'Polygon /v3/reference/financials (PE/PB/ROE/EPS 等财务比率). Yahoo 作为免费 fallback. 供基本面因子计算' },
+  'src-sec':    { sprint: '待安排',               room: '(后续 sprint)',                        status: 'planning', notes: 'SEC EDGAR 10-K/Q/8-K 解析' },
+  'src-news':   { sprint: 'Sprint 1 — 数据基座', room: '01-data-architecture/02-news-data',    status: 'done',     notes: 'NewsAPI + Perplexity + Nasdaq RSS, 跨源去重' },
+  'src-fred':   { sprint: 'Sprint 1 + 2',         room: '01-data-architecture/03-macro-data + 02-models/01-macro-sources', status: 'done', notes: 'FRED 19 个宏观指标, 日度同步' },
+  'src-poly2':  { sprint: '— (Phase 2)',          room: '—',                                     status: 'phase2',   notes: 'Polymarket 事件概率, Phase 2' },
+  'src-pos':    { sprint: 'Sprint 5',             room: '05-execution/03-trade-execution',      status: 'planning', notes: 'Alpaca 账户实时持仓快照' },
+  'src-trades': { sprint: 'Sprint 5',             room: '05-execution/03-trade-execution',      status: 'planning', notes: '历史成交记录' },
+
+  // L2 processing
+  'p-alpha':    { sprint: 'Sprint 2',             room: '02-models/04-alpha-mining',             status: 'planning', notes: 'Alpha158 表达式因子引擎' },
+  'p-funnel':   { sprint: 'Sprint 1',             room: '01-data-architecture/01-stock-data',    status: 'done',     notes: '四层漏斗 8000→4000→500→100' },
+  'p-fund':     { sprint: 'Sprint 1',             room: '01-data-architecture/04-factor-storage', status: 'planning', notes: '基本面因子存储' },
+  'p-sec':      { sprint: '待安排',               room: '(后续 sprint)',                          status: 'planning', notes: 'GPT-4.1 long context 解析财报' },
+  'p-g1':       { sprint: 'Sprint 1',             room: '01-data-architecture/02-news-data (m2)', status: 'done',     notes: 'G1 去重 + 实体识别 + 来源校验' },
+  'p-g2':       { sprint: 'Sprint 1',             room: '01-data-architecture/02-news-data (m3)', status: 'done',     notes: 'G2 FinBERT 情绪 + 主题 + 紧急度' },
+  'p-g3':       { sprint: 'Sprint 1',             room: '01-data-architecture/02-news-data (m4)', status: 'done',     notes: 'G3 Claude Haiku 深度分析, 日限 10 篇' },
+  'p-lgbm':     { sprint: 'Sprint 2',             room: '02-models/02-small-models',             status: 'planning', notes: 'LightGBM 收益预测' },
+  'p-xgb':      { sprint: 'Sprint 3',             room: '03-factor-scoring/01-multi-factor-fusion', status: 'planning', notes: 'XGBoost 多因子非线性融合' },
+  'p-cgraph':   { sprint: 'Sprint 3',             room: '03-factor-scoring/06-knowledge-graph',  status: 'planning', notes: '公司关系图 100 节点 500 边' },
+  'p-zscore':   { sprint: 'Sprint 2',             room: '02-models/02-macro-scoring',            status: 'done',     notes: 'Z-score 252 日标准化' },
+  'p-tilt':     { sprint: 'Sprint 2',             room: '02-models/03-sector-tilts',             status: 'done',     notes: 'MacroTiltEngine 11 GICS × 19 指标' },
+  'p-mgraph':   { sprint: 'Sprint 3',             room: '03-factor-scoring/06-knowledge-graph',  status: 'planning', notes: '宏观因果图 30 节点 70 有向边' },
+  'p-delta':    { sprint: '— (Phase 2)',          room: '—',                                      status: 'phase2',   notes: 'Polymarket 概率 delta 检测' },
+  'p-3sig':     { sprint: '— (Phase 2)',          room: '—',                                      status: 'phase2',   notes: 'FC 3σ 防守机制' },
+
+  // L3 features
+  'f-tech':      { sprint: 'Sprint 2',             room: '02-models/04-alpha-mining',            status: 'planning', notes: '158 技术因子向量' },
+  'f-pred':      { sprint: 'Sprint 2',             room: '02-models/02-small-models',            status: 'planning', notes: '未来 5 日收益预测' },
+  'f-composite': { sprint: 'Sprint 3',             room: '03-factor-scoring/01-multi-factor-fusion', status: 'planning', notes: '综合评分 (XGBoost 输出)' },
+  'f-u100':      { sprint: 'Sprint 1 + 4',         room: '01-data-architecture/01-stock-data → 04-portfolio/01-universe-mgmt', status: 'done', notes: 'U100 候选池, 已有基础版' },
+  'f-fund':      { sprint: 'Sprint 1',             room: '01-data-architecture/04-factor-storage', status: 'planning', notes: 'PE / PB / ROE 因子' },
+  'f-sec':       { sprint: '待安排',               room: '(后续 sprint)',                         status: 'planning', notes: '从财报抽取的财务数字' },
+  'f-signal':    { sprint: '— (Phase 2)',          room: '—',                                      status: 'phase2',   notes: 'FC Tier-1/2/3 信号分级' },
+  'f-prop':      { sprint: 'Sprint 3',             room: '03-factor-scoring/06-knowledge-graph',  status: 'planning', notes: 'propagation 传染分数' },
+  'f-news':      { sprint: 'Sprint 1',             room: '01-data-architecture/02-news-data',    status: 'done',     notes: '周度情绪聚合 (sentiment_score)' },
+  'f-tilt':      { sprint: 'Sprint 2',             room: '02-models/03-sector-tilts (+ 04-style-tilts)', status: 'done', notes: 'sector_tilt 完成, style_tilt 待建' },
+  'f-cycle':     { sprint: 'Sprint 2',             room: '02-models/02-macro-scoring',           status: 'done',     notes: '5 种经济周期标签' },
+  'f-proba':     { sprint: '— (Phase 2)',          room: '—',                                      status: 'phase2',   notes: 'Polymarket 概率悬崖特征' },
+  'f-pos':       { sprint: 'Sprint 5',             room: '05-execution/03-trade-execution',      status: 'planning', notes: '当前仓位快照' },
+  'f-price':     { sprint: '— (Phase 2)',          room: '—',                                      status: 'phase2',   notes: 'FC 实时价格监控' },
+  'f-guard':     { sprint: '— (Phase 2)',          room: '—',                                      status: 'phase2',   notes: 'FC 止损信号' },
+  'f-reward':    { sprint: 'Sprint 4/5',           room: '04-portfolio/02-portfolio-construction', status: 'planning', notes: 'RL reward 信号' },
+
+  // L4 RL
+  'rl-dqn':  { sprint: 'Sprint 4',             room: '04-portfolio/02-portfolio-construction', status: 'planning', notes: 'DQN 离散选股 100→8' },
+  'rl-ppo':  { sprint: 'Sprint 4',             room: '04-portfolio/02-portfolio-construction', status: 'planning', notes: 'PPO/SAC 连续权重分配' },
+  'rl-exit': { sprint: '— (Phase 2)',          room: '—',                                       status: 'phase2',   notes: 'FC 退出模型 (target/stop + RL)' },
+  'tr-core': { sprint: 'Sprint 5',             room: '05-execution/01-session-mgmt',           status: 'planning', notes: '周度训练调度' },
+
+  // L5 decision
+  'dec-mc': { sprint: 'Sprint 4',             room: '04-portfolio/01-decision-orchestration (+ 02-validation-layer, 03-decision-log, 04-approval-workflow)', status: 'planning', notes: 'MC 决策 LLM + 验证层 + 审批' },
+  'dec-fc': { sprint: '— (Phase 2)',          room: '—',                                       status: 'phase2',   notes: 'FC 实时决策 LLM' },
+
+  // L6 output
+  'out-mc':    { sprint: 'Sprint 5',             room: '05-execution/03-trade-execution',       status: 'planning', notes: '周度新组合 → Alpaca 周一开盘' },
+  'out-fc':    { sprint: '— (Phase 2)',          room: '—',                                      status: 'phase2',   notes: 'FC 临场买卖' },
+  'out-guard': { sprint: 'Sprint 5 + Phase 2',   room: '05-execution/04-risk-controls (+ Phase 2)', status: 'planning', notes: '紧急止损机制' },
+};
+
+const STATUS_LABEL = {
+  done:     { txt: '✓ 已完成', cls: 'done' },
+  planning: { txt: '🚧 规划中',  cls: 'planning' },
+  phase2:   { txt: '🔮 Phase 2', cls: 'phase2' },
+};
+
+function showRoomPanel(id) {
+  const meta = ROOM_MAP[id];
+  const panel = document.getElementById('room-panel');
+  if (!meta) { panel.classList.remove('show'); return; }
+  const el = document.getElementById(id);
+  const title = (el?.textContent || '').split('\n')[0].trim().slice(0, 50);
+  const descSpan = el?.querySelector('.d');
+  document.getElementById('rp-title').textContent = title;
+  document.getElementById('rp-desc').textContent = descSpan ? descSpan.textContent : '';
+  const s = STATUS_LABEL[meta.status] || STATUS_LABEL.planning;
+  document.getElementById('rp-status-wrap').innerHTML =
+    `<span class="rp-status ${s.cls}">${s.txt}</span>`;
+  document.getElementById('rp-sprint').textContent = meta.sprint;
+  document.getElementById('rp-room').textContent = meta.room;
+  document.getElementById('rp-notes').textContent = meta.notes;
+  panel.classList.add('show');
+}
+
+document.getElementById('rp-close').addEventListener('click', () => {
+  document.getElementById('room-panel').classList.remove('show');
+});
+
+document.querySelectorAll('.n').forEach(n => {
+  if (!n.id) return;
+  n.addEventListener('click', e => {
+    e.stopPropagation();
+    if (selectedId === n.id) {
+      selectedId = null;
+      document.getElementById('room-panel').classList.remove('show');
+    } else {
+      selectedId = n.id;
+      showRoomPanel(n.id);
+    }
+    applyHighlight();
+  });
+});
+
+document.getElementById('reset-btn').addEventListener('click', () => {
+  selectedId = null;
+  document.getElementById('room-panel').classList.remove('show');
+  applyHighlight();
+});
+
+document.querySelectorAll('.mode-btn').forEach(b => {
+  b.addEventListener('click', () => {
+    document.querySelectorAll('.mode-btn').forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    mode = b.dataset.mode;
+    applyHighlight();
+  });
+});
+
+// Layer labels
+document.querySelectorAll('.layer').forEach(l => {
+  const label = l.dataset.label;
+  if (label) {
+    const el = document.createElement('div');
+    el.className = 'layer-label';
+    el.textContent = label;
+    l.style.position = 'relative';
+    l.appendChild(el);
+  }
+});
+
+requestAnimationFrame(drawWires);
+window.addEventListener('resize', drawWires);
+</script>
+
+</body>
+</html>
