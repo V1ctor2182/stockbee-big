@@ -1,0 +1,21 @@
+spec_id: "intent-04-prediction-market-data-001"
+type: intent
+state: draft
+intent:
+  summary: "Polymarket 订单簿只读采集 + 二元套利统计"
+  detail: |
+    只读采集 Polymarket 订单簿，统计 YES+NO 最优卖价之和 < $1 的频率、深度、持续时间和扣费后净 edge。
+    不下单、不接触私钥或资金。
+constraints: []
+indexing:
+  type: intent
+  priority: high
+  layer: feature
+  domain: "quantitative-trading"
+  tags: ["polymarket", "prediction-market", "arbitrage"]
+provenance:
+  source_type: issue_extraction
+  confidence: 0.8
+  source_ref: "https://github.com/V1ctor2182/stockbee-big/issues/36"
+relations: []
+anchors: []

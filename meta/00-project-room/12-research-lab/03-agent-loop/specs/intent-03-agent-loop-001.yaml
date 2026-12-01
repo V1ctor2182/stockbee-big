@@ -1,0 +1,23 @@
+spec_id: "intent-03-agent-loop-001"
+type: intent
+state: active
+intent:
+  summary: "调度、研究、数据、审核 Agent 的研究循环"
+  detail: |
+    research/ 工坊（CLAUDE.md、看板、journal、策略模板、审核清单、字典）+ .claude/agents（researcher、data-engineer、reviewer）
+    + .claude/commands（/new-strategy、/daily-loop）。.claude/settings.json 禁止 Agent 编辑风控层和读取 .env。
+constraints: []
+indexing:
+  type: intent
+  priority: high
+  layer: feature
+  domain: "quantitative-trading"
+  tags: ["agents", "workflow"]
+provenance:
+  source_type: implementation_verified
+  confidence: 1.0
+  source_ref: "https://github.com/V1ctor2182/stockbee-big/issues/36"
+relations: []
+anchors:
+  - { file: "research/CLAUDE.md", type: implementation }
+  - { file: ".claude/settings.json", type: implementation }

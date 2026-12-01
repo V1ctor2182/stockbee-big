@@ -1,8 +1,8 @@
 tree:
   root: "00-project-room"
   generated_at: "2026-03-24"
-  updated_at: "2026-03-24"
-  total_rooms: 49
+  updated_at: "2026-12-01"
+  total_rooms: 54
 
   rooms:
     - id: "00-project-room"
@@ -113,3 +113,13 @@ tree:
             - { id: "01-info-sources", type: feature, priority: P2, phase: 2, status: "待研究" }
             - { id: "02-decision-history", type: feature, priority: P2, phase: 3, status: "待开发" }
             - { id: "03-openclaw-crawler", type: feature, priority: P2, phase: 3, status: "待研究" }
+
+        - id: "12-research-lab"
+          type: epic
+          priority: P1
+          phase: 1
+          children:
+            - { id: "01-backtest-engine", type: feature, priority: P1, phase: 1, status: "已完成" }
+            - { id: "02-risk-layer", type: feature, priority: P1, phase: 1, status: "已完成" }
+            - { id: "03-agent-loop", type: feature, priority: P1, phase: 1, status: "已完成" }
+            - { id: "04-prediction-market-data", type: feature, priority: P1, phase: 1, status: "待开发", note: "m1: Polymarket 订单簿只读采集 + 二元套利统计" }
