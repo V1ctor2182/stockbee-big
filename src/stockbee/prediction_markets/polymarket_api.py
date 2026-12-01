@@ -1,0 +1,220 @@
+"""Read-only Polymarket HTTP boundary. Public endpoints, no keys, no orders.
+
+- Markets: GET https://gamma-api.polymarket.com/markets
+- Books: POST https://clob.polymarket.com/books, see
+  https://docs.polymarket.com/api-reference/market-data/get-order-books-request-body.md.
+  Books carry ``tick_size`` and ``min_order_size``. Live responses on
+  2026-12-01 listed asks worst first and dropped unknown token ids.
+- Limits, https://docs.polymarket.com/api-reference/rate-limits.md: CLOB
+  ``/books`` 500 req / 10 s, Gamma ``/markets`` 300 req / 10 s.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+from stockbee.prediction_markets.binary_arb import (
+    DEFAULT_FEE_MODEL,
+    NO_FEES,
+    BookLevel,
+    BookSnapshot,
+    FeeModel,
+    PairSnapshot,
+)
+
+logger = logging.getLogger(__name__)
+
+GAMMA_API_BASE = "https://gamma-api.polymarket.com"
+CLOB_API_BASE = "https://clob.polymarket.com"
+BOOKS_BATCH = 100
+_HEADERS = {"Accept": "application/json", "User-Agent": "StockBEE/1.0"}
+_RETRY_DELAYS_S = (0.5, 1.0, 2.0, 4.0)
+
+
+@dataclass(frozen=True)
+class BinaryMarket:
+    market_id: str
+    slug: str
+    question: str
+    end_date: str
+    outcomes: tuple[str, str]
+    token_ids: tuple[str, str]
+    fee_model: FeeModel
+    volume_24h: float
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "market_id": self.market_id,
+            "slug": self.slug,
+            "question": self.question,
+            "end_date": self.end_date,
+            "outcomes": list(self.outcomes),
+            "token_ids": list(self.token_ids),
+            "fee_rate": self.fee_model.rate,
+            "fee_exponent": self.fee_model.exponent,
+            "volume_24h": self.volume_24h,
+        }
+
+    @classmethod
+    def from_json(cls, d: dict[str, Any]) -> BinaryMarket:
+        return cls(
+            market_id=d["market_id"],
+            slug=d["slug"],
+            question=d["question"],
+            end_date=d["end_date"],
+            outcomes=tuple(d["outcomes"]),
+            token_ids=tuple(d["token_ids"]),
+            fee_model=FeeModel(rate=float(d["fee_rate"]), exponent=float(d["fee_exponent"])),
+            volume_24h=float(d["volume_24h"]),
+        )
+
+
+def parse_market(raw: dict[str, Any]) -> BinaryMarket | None:
+    if not (raw.get("enableOrderBook") and raw.get("acceptingOrders")):
+        return None
+    try:
+        outcomes = _json_list(raw["outcomes"])
+        token_ids = _json_list(raw["clobTokenIds"])
+        market_id = str(raw["conditionId"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if len(outcomes) != 2 or len(token_ids) != 2:
+        return None
+    return BinaryMarket(
+        market_id=market_id,
+        slug=str(raw.get("slug", "")),
+        question=str(raw.get("question", "")),
+        end_date=str(raw.get("endDate", "")),
+        outcomes=(str(outcomes[0]), str(outcomes[1])),
+        token_ids=(str(token_ids[0]), str(token_ids[1])),
+        fee_model=_parse_fee_model(raw),
+        volume_24h=float(raw.get("volume24hr") or 0.0),
+    )
+
+
+def _parse_fee_model(raw: dict[str, Any]) -> FeeModel:
+    if raw.get("feesEnabled") is False:
+        return NO_FEES
+    schedule = raw.get("feeSchedule")
+    if not isinstance(schedule, dict) or "rate" not in schedule:
+        return DEFAULT_FEE_MODEL
+    return FeeModel(rate=float(schedule["rate"]), exponent=float(schedule.get("exponent", 1)))
+
+
+def _json_list(value: Any) -> list:
+    parsed = json.loads(value) if isinstance(value, str) else value
+    if not isinstance(parsed, list):
+        raise ValueError("expected a list")
+    return parsed
+
+
+def parse_book(raw: Any) -> BookSnapshot:
+    try:
+        asks = tuple(
+            sorted(
+                (BookLevel(price=float(a["price"]), size=float(a["size"])) for a in raw["asks"]),
+                key=lambda lvl: lvl.price,
+            )
+        )
+        book = BookSnapshot(
+            token_id=str(raw["asset_id"]),
+            asks=asks,
+            tick_size=float(raw["tick_size"]),
+            min_order_size=float(raw["min_order_size"]),
+            server_ts_ms=int(raw["timestamp"]),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"malformed book: {exc!r}") from exc
+    if any(not (0.0 < lvl.price < 1.0) or lvl.size <= 0 for lvl in asks):
+        raise ValueError("malformed book: ask outside (0, 1) or non-positive size")
+    return book
+
+
+def pair_from_record(record: dict[str, Any]) -> PairSnapshot:
+    market = BinaryMarket.from_json(record["market"])
+    books = {b.token_id: b for b in (parse_book(raw) for raw in record["books"])}
+    return PairSnapshot(
+        market_id=market.market_id,
+        slug=market.slug,
+        polled_at=datetime.fromisoformat(record["polled_at"]),
+        yes=books[market.token_ids[0]],
+        no=books[market.token_ids[1]],
+        fee_model=market.fee_model,
+    )
+
+
+def _request_json(req: Request) -> Any:
+    for attempt, delay in enumerate((*_RETRY_DELAYS_S, None)):
+        try:
+            with urlopen(req, timeout=10) as resp:
+                return json.loads(resp.read().decode())
+        except HTTPError as exc:
+            retryable = exc.code == 429 or exc.code >= 500
+            if not retryable or delay is None:
+                raise
+        except (URLError, TimeoutError, json.JSONDecodeError):
+            if delay is None:
+                raise
+        logger.warning("Polymarket request retry %d on %s", attempt + 1, req.full_url.split("?")[0])
+        time.sleep(delay)
+
+
+def _gamma_markets(params: dict[str, Any]) -> list[dict[str, Any]]:
+    req = Request(f"{GAMMA_API_BASE}/markets?{urlencode(params)}", headers=_HEADERS)
+    data = _request_json(req)
+    return data if isinstance(data, list) else []
+
+
+def select_markets(n: int, now: datetime | None = None) -> list[BinaryMarket]:
+    now = now or datetime.now(timezone.utc)
+    window_end = now + timedelta(minutes=30)
+    short: list[BinaryMarket] = []
+    for offset in (0, 100):
+        for raw in _gamma_markets({
+            "limit": 100, "offset": offset, "active": "true", "closed": "false",
+            "end_date_min": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "end_date_max": window_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }):
+            m = parse_market(raw)
+            if m and "updown" in m.slug:
+                short.append(m)
+    short.sort(key=lambda m: (m.end_date, -m.volume_24h))
+
+    by_volume = [
+        m for m in (parse_market(raw) for raw in _gamma_markets({
+            "limit": 100, "active": "true", "closed": "false",
+            "order": "volume24hr", "ascending": "false",
+        }))
+        if m is not None
+    ]
+
+    chosen: dict[str, BinaryMarket] = {}
+    for m in short[: n // 2] + by_volume + short[n // 2:]:
+        if len(chosen) >= n:
+            break
+        chosen.setdefault(m.market_id, m)
+    return list(chosen.values())
+
+
+def fetch_books(token_ids: list[str]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for i in range(0, len(token_ids), BOOKS_BATCH):
+        body = json.dumps([{"token_id": t} for t in token_ids[i:i + BOOKS_BATCH]]).encode()
+        req = Request(
+            f"{CLOB_API_BASE}/books",
+            data=body,
+            headers={**_HEADERS, "Content-Type": "application/json"},
+            method="POST",
+        )
+        data = _request_json(req)
+        if isinstance(data, list):
+            out.extend(data)
+    return out
