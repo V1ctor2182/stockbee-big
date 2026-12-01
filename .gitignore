@@ -1,4 +1,7 @@
 __pycache__/
-.claude/
+.claude/*
+!.claude/agents/
+!.claude/commands/
+!.claude/settings.json
 data/
 .DS_Store
