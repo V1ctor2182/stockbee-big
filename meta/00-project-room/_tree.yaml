@@ -122,4 +122,4 @@ tree:
             - { id: "01-backtest-engine", type: feature, priority: P1, phase: 1, status: "已完成" }
             - { id: "02-risk-layer", type: feature, priority: P1, phase: 1, status: "已完成" }
             - { id: "03-agent-loop", type: feature, priority: P1, phase: 1, status: "已完成" }
-            - { id: "04-prediction-market-data", type: feature, priority: P1, phase: 1, status: "待开发", note: "m1: Polymarket 订单簿只读采集 + 二元套利统计" }
+            - { id: "04-prediction-market-data", type: feature, priority: P1, phase: 1, status: "已完成", note: "m1: Polymarket 订单簿只读采集 + 二元套利统计" }

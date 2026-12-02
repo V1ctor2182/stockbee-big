@@ -1,5 +1,5 @@
 progress:
-  completion: 0.75
+  completion: 1.0
   milestones:
     - id: "m1-回测引擎与风控"
       name: "回测引擎 + 风控层"
@@ -11,6 +11,6 @@ progress:
       completed_at: "2026-12-01"
     - id: "m3-预测市场数据"
       name: "预测市场数据"
-      status: pending
-      completed_at: null
+      status: completed
+      completed_at: "2026-12-01"
   commits: []
