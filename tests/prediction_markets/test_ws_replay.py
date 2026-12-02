@@ -78,3 +78,51 @@ def test_truncated_final_gzip_member_ends_that_file_and_later_files_still_read(t
 
     assert records[-1] == {"kind": "after"}
     assert [r["i"] for r in records[:-1]] == list(range(len(records) - 1))
+
+
+def _event_line(n, fee_rate=0.0):
+    markets = [{
+        "market_id": f"c{i}", "slug": f"o{i}", "question": "q", "end_date": "",
+        "outcomes": ["Yes", "No"], "token_ids": [f"y{i}", f"n{i}"],
+        "fee_rate": fee_rate, "fee_exponent": 1.0, "volume_24h": 0.0,
+    } for i in range(n)]
+    return {"t": 0.0, "kind": "events", "events": [{
+        "event_id": "e1", "slug": "fed-decision", "end_date": "", "volume_24h": 0.0,
+        "exhaustive": True, "reason": "", "markets": markets,
+    }]}
+
+
+def _run_event(n, asks_by_token, fee_rate=0.0):
+    r = Replay()
+    r.feed(_event_line(n, fee_rate))
+    for token, asks in asks_by_token.items():
+        r.feed(_book(token, 1000, asks))
+    r.feed(_book("y0", 2000, [(0.99, 1)]))
+    return {x.kind: x for x in r.finish()[0].episodes}, r
+
+
+def test_yes_bundle_depth_is_capped_by_the_thinnest_outcome_book():
+    eps, _ = _run_event(3, {
+        "y0": [(0.30, 500)], "y1": [(0.30, 12), (0.45, 500)], "y2": [(0.30, 500)],
+    })
+
+    assert eps["yes_net"].max_shares == 12
+    assert round(eps["yes_net"].max_edge_usd, 4) == 1.2
+
+
+def test_taker_fees_on_every_leg_turn_a_099_ask_sum_into_no_arb():
+    asks = {"y0": [(0.33, 100)], "y1": [(0.33, 100)], "y2": [(0.33, 100)]}
+
+    free, _ = _run_event(3, asks, fee_rate=0.0)
+    taxed, _ = _run_event(3, asks, fee_rate=0.05)
+
+    assert "yes_net" in free
+    assert "yes_gross" in taxed and "yes_net" not in taxed
+
+
+def test_one_outcome_without_asks_means_no_bundle_evaluation_not_a_cheap_bundle():
+    eps, r = _run_event(3, {"y0": [(0.20, 100)], "y1": [(0.20, 100)], "y2": []})
+
+    event = r.groups["e1"]
+    assert eps == {}
+    assert sum(event.sums["yes"].values()) == 0 and event.incomplete["yes"] > 0

@@ -4,6 +4,12 @@ The docs leave ``price_change`` ``side`` undefined; their example pairs a BUY at
 0.5 with best_bid 0.5, so SELL is read as the ask side. The server sends a
 ``book`` for each token after a trade, so events sharing a timestamp must be
 applied together before the pair is evaluated.
+
+A neg-risk event is evaluated as one group over all its outcome books. Buying
+YES on every outcome pays $1 and buying NO on every outcome pays N - 1 when
+exactly one outcome wins. The sum of YES bids is read as N minus the sum of NO
+asks, since a market's YES and NO tokens share one book. Converting NO on one
+outcome into YES on all the others is not modelled.
 """
 
 from __future__ import annotations
@@ -28,8 +34,9 @@ from stockbee.prediction_markets.binary_arb import (
     BookSnapshot,
     PairSnapshot,
     analyze_pair,
+    walk_bundle,
 )
-from stockbee.prediction_markets.polymarket_api import BinaryMarket
+from stockbee.prediction_markets.polymarket_api import BinaryMarket, OutcomeEvent
 
 MIN_ORDER_SIZE = 5.0
 BREAK_EVEN_SUM = 0.975
@@ -81,7 +88,7 @@ class AskLadder:
 
 @dataclass(frozen=True)
 class WsEpisode:
-    kind: Kind
+    kind: str
     market_id: str
     slug: str
     start_ms: int
@@ -89,6 +96,7 @@ class WsEpisode:
     evaluations: int
     max_shares: float
     max_edge_usd: float
+    max_edge_per_share: float
     min_sum: float
     censored: bool
 
@@ -98,59 +106,109 @@ class WsEpisode:
 
 
 class _Run:
-    __slots__ = ("start_ms", "evaluations", "max_shares", "max_edge", "min_sum")
+    __slots__ = ("start_ms", "evaluations", "max_shares", "max_edge", "max_unit", "min_sum")
 
     def __init__(self, start_ms: int) -> None:
         self.start_ms = start_ms
         self.evaluations = 0
-        self.max_shares = self.max_edge = 0.0
-        self.min_sum = 1.0
+        self.max_shares = self.max_edge = self.max_unit = 0.0
+        self.min_sum = float("inf")
 
 
-@dataclass(eq=False, slots=True)
-class PairState:
-    market: BinaryMarket
-    clock_ms: int = 0
-    batch_ts_ms: int | None = None
-    first_eval_ms: int | None = None
-    last_eval_ms: int | None = None
-    evaluations: int = 0
-    sums: Counter = field(default_factory=Counter)
-    runs: dict[Kind, _Run] = field(default_factory=dict)
-    episodes: list[WsEpisode] = field(default_factory=list)
+class GroupState:
+    def __init__(self, key: str) -> None:
+        self.key = key
+        self.clock_ms = 0
+        self.batch_ts_ms: int | None = None
+        self.first_eval_ms: int | None = None
+        self.last_eval_ms: int | None = None
+        self.evaluations = 0
+        self.runs: dict[str, _Run] = {}
+        self.episodes: list[WsEpisode] = []
 
-    def step(self, ts_ms: int, sum_: float | None, result: ArbResult | None) -> None:
-        if sum_ is not None:
-            self.evaluations += 1
-            self.sums[round(sum_, 4)] += 1
-            if self.first_eval_ms is None:
-                self.first_eval_ms = ts_ms
-            self.last_eval_ms = ts_ms
-        for kind in KINDS:
-            shares, edge = _measure(kind, sum_, result)
-            run = self.runs.get(kind)
-            if shares > 0:
-                if run is None:
-                    run = self.runs[kind] = _Run(ts_ms)
-                run.evaluations += 1
-                run.max_shares = max(run.max_shares, shares)
-                run.max_edge = max(run.max_edge, edge)
-                run.min_sum = min(run.min_sum, sum_)
-            elif run is not None:
-                self._close(kind, ts_ms, censored=False)
+    @property
+    def slug(self) -> str:
+        raise NotImplementedError
+
+    @property
+    def tokens(self) -> tuple[str, ...]:
+        raise NotImplementedError
+
+    def evaluate(self, books: dict[str, AskLadder], ts_ms: int) -> None:
+        raise NotImplementedError
+
+    def _seen(self, ts_ms: int) -> None:
+        self.evaluations += 1
+        if self.first_eval_ms is None:
+            self.first_eval_ms = ts_ms
+        self.last_eval_ms = ts_ms
+
+    def _track(self, kind: str, ts_ms: int, shares: float, edge: float, sum_: float | None) -> None:
+        run = self.runs.get(kind)
+        if shares > 0:
+            if run is None:
+                run = self.runs[kind] = _Run(ts_ms)
+            run.evaluations += 1
+            run.max_shares = max(run.max_shares, shares)
+            run.max_edge = max(run.max_edge, edge)
+            run.max_unit = max(run.max_unit, edge / shares)
+            run.min_sum = min(run.min_sum, sum_)
+        elif run is not None:
+            self._close(kind, ts_ms, censored=False)
 
     def close_all(self, censored: bool) -> None:
         for kind in list(self.runs):
             self._close(kind, self.clock_ms, censored)
 
-    def _close(self, kind: Kind, end_ms: int, censored: bool) -> None:
+    def _close(self, kind: str, end_ms: int, censored: bool) -> None:
         run = self.runs.pop(kind)
         self.episodes.append(WsEpisode(
-            kind=kind, market_id=self.market.market_id, slug=self.market.slug,
+            kind=kind, market_id=self.key, slug=self.slug,
             start_ms=run.start_ms, end_ms=end_ms, evaluations=run.evaluations,
-            max_shares=run.max_shares, max_edge_usd=run.max_edge,
+            max_shares=run.max_shares, max_edge_usd=run.max_edge, max_edge_per_share=run.max_unit,
             min_sum=run.min_sum, censored=censored,
         ))
+
+
+class PairState(GroupState):
+    def __init__(self, market: BinaryMarket) -> None:
+        super().__init__(market.market_id)
+        self.market = market
+        self.sums: Counter = Counter()
+
+    @property
+    def slug(self) -> str:
+        return self.market.slug
+
+    @property
+    def tokens(self) -> tuple[str, ...]:
+        return self.market.token_ids
+
+    def step(self, ts_ms: int, sum_: float | None, result: ArbResult | None) -> None:
+        if sum_ is not None:
+            self._seen(ts_ms)
+            self.sums[round(sum_, 4)] += 1
+        for kind in KINDS:
+            self._track(kind, ts_ms, *_measure(kind, sum_, result), sum_)
+
+    def evaluate(self, books: dict[str, AskLadder], ts_ms: int) -> None:
+        yes_t, no_t = self.market.token_ids
+        yes, no = books.get(yes_t), books.get(no_t)
+        if yes is None or no is None or yes.best is None or no.best is None:
+            self.step(ts_ms, None, None)
+            return
+        sum_ = yes.best + no.best
+        result = None
+        if sum_ < 1.0:
+            result = analyze_pair(PairSnapshot(
+                market_id=self.market.market_id,
+                slug=self.market.slug,
+                polled_at=datetime.fromtimestamp(ts_ms / 1000, timezone.utc),
+                yes=yes.snapshot(yes_t, ts_ms),
+                no=no.snapshot(no_t, ts_ms),
+                fee_model=self.market.fee_model,
+            ))
+        self.step(ts_ms, sum_, result)
 
 
 def _measure(kind: Kind, sum_: float | None, r: ArbResult | None) -> tuple[float, float]:
@@ -163,11 +221,59 @@ def _measure(kind: Kind, sum_: float | None, r: ArbResult | None) -> tuple[float
     return r.gross_shares, r.gross_edge_usd
 
 
+EVENT_KINDS = ("yes_gross", "yes_net", "no_gross", "no_net")
+
+
+class EventState(GroupState):
+    def __init__(self, event: OutcomeEvent) -> None:
+        super().__init__(event.event_id)
+        self.event = event
+        self.sums: dict[str, Counter] = {"yes": Counter(), "no": Counter()}
+        self.incomplete: Counter = Counter()
+
+    @property
+    def slug(self) -> str:
+        return self.event.slug
+
+    @property
+    def tokens(self) -> tuple[str, ...]:
+        return tuple(t for m in self.event.markets for t in m.token_ids)
+
+    def evaluate(self, books: dict[str, AskLadder], ts_ms: int) -> None:
+        markets = self.event.markets
+        n = len(markets)
+        fees = [m.fee_model for m in markets]
+        seen = False
+        for leg, side, payout in ((0, "yes", 1.0), (1, "no", n - 1.0)):
+            legs = [books.get(m.token_ids[leg]) for m in markets]
+            if any(lad is None or lad.best is None for lad in legs):
+                self.incomplete[side] += 1
+                self._track(f"{side}_gross", ts_ms, 0.0, 0.0, None)
+                self._track(f"{side}_net", ts_ms, 0.0, 0.0, None)
+                continue
+            seen = True
+            cost = sum(lad.best for lad in legs)
+            self.sums[side][round(cost if side == "yes" else n - cost, 4)] += 1
+            gross = net = (0.0, 0.0)
+            if cost < payout:
+                levels = [tuple(BookLevel(p, lad.levels[p]) for p in sorted(lad.levels)) for lad in legs]
+                gross = walk_bundle(levels, lambda px: payout - sum(px))
+                net = walk_bundle(
+                    levels, lambda px: payout - sum(px) - sum(f.fee(x, 1.0) for f, x in zip(fees, px))
+                )
+                if net[0] < MIN_ORDER_SIZE:
+                    net = (0.0, 0.0)
+            self._track(f"{side}_gross", ts_ms, *gross, cost)
+            self._track(f"{side}_net", ts_ms, *net, cost)
+        if seen:
+            self._seen(ts_ms)
+
+
 class Replay:
     def __init__(self) -> None:
         self.books: dict[str, AskLadder] = {}
-        self.pairs: dict[str, PairState] = {}
-        self.pair_of: dict[str, PairState] = {}
+        self.groups: dict[str, GroupState] = {}
+        self.group_of: dict[str, GroupState] = {}
         self.lines = self.events = self.errors = 0
         self.cross_checked = self.cross_mismatch = self.stale_pruned = 0
         self.first_ms: int | None = None
@@ -185,26 +291,33 @@ class Replay:
         elif kind == "markets":
             for raw in rec["markets"]:
                 m = BinaryMarket.from_json(raw)
-                pair = self.pairs.get(m.market_id)
-                if pair is None:
-                    pair = self.pairs[m.market_id] = PairState(m)
-                    for t in m.token_ids:
-                        self.pair_of[t] = pair
-                else:
-                    pair.market = m
+                self._upsert(m.market_id, lambda: PairState(m), "market", m)
+        elif kind == "events":
+            for raw in rec["events"]:
+                e = OutcomeEvent.from_json(raw)
+                self._upsert(e.event_id, lambda: EventState(e), "event", e)
         elif kind == "error":
             self.errors += 1
             self.cut()
 
+    def _upsert(self, key: str, make: Callable[[], GroupState], attr: str, value: Any) -> None:
+        group = self.groups.get(key)
+        if group is None:
+            group = self.groups[key] = make()
+        else:
+            setattr(group, attr, value)
+        for t in group.tokens:
+            self.group_of[t] = group
+
     def cut(self) -> None:
-        for pair in self.pairs.values():
-            self._evaluate_batch(pair)
-            pair.close_all(censored=True)
+        for group in self.groups.values():
+            self._evaluate_batch(group)
+            group.close_all(censored=True)
         self.books.clear()
 
-    def finish(self) -> list[PairState]:
+    def finish(self) -> list[GroupState]:
         self.cut()
-        return list(self.pairs.values())
+        return list(self.groups.values())
 
     def _event(self, ev: dict[str, Any], recv_ms: int) -> None:
         et = ev.get("event_type")
@@ -220,7 +333,7 @@ class Replay:
             self.first_ms = ts
         self.last_ms = max(self.last_ms, ts)
 
-        touched = {self.pair_of[t] for t in tokens if t in self.pair_of}
+        touched = {self.group_of[t] for t in tokens if t in self.group_of}
         for pair in touched:
             clock = max(ts, pair.clock_ms)
             if pair.batch_ts_ms is not None and pair.batch_ts_ms != clock:
@@ -255,28 +368,12 @@ class Replay:
             ladder.drop_below(theirs)
             self.stale_pruned += 1
 
-    def _evaluate_batch(self, pair: PairState) -> None:
-        ts = pair.batch_ts_ms
+    def _evaluate_batch(self, group: GroupState) -> None:
+        ts = group.batch_ts_ms
         if ts is None:
             return
-        pair.batch_ts_ms = None
-        yes_t, no_t = pair.market.token_ids
-        yes, no = self.books.get(yes_t), self.books.get(no_t)
-        if yes is None or no is None or yes.best is None or no.best is None:
-            pair.step(ts, None, None)
-            return
-        sum_ = yes.best + no.best
-        result = None
-        if sum_ < 1.0:
-            result = analyze_pair(PairSnapshot(
-                market_id=pair.market.market_id,
-                slug=pair.market.slug,
-                polled_at=datetime.fromtimestamp(ts / 1000, timezone.utc),
-                yes=yes.snapshot(yes_t, ts),
-                no=no.snapshot(no_t, ts),
-                fee_model=pair.market.fee_model,
-            ))
-        pair.step(ts, sum_, result)
+        group.batch_ts_ms = None
+        group.evaluate(self.books, ts)
 
 
 def _first_t(path: Path) -> float:
@@ -296,13 +393,14 @@ def _utc(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _sum_quantiles(sums: Counter) -> str:
+def _sum_quantiles(sums: Counter, descending: bool = False) -> str:
     n = sum(sums.values())
     if not n:
         return "n/a"
-    ordered = sorted(sums.items())
+    ordered = sorted(sums.items(), reverse=descending)
+    labels = ("max", "p99", "p90", "p50") if descending else ("min", "p1", "p10", "p50")
     out = []
-    for label, q in (("min", 0.0), ("p1", 0.01), ("p10", 0.1), ("p50", 0.5)):
+    for label, q in zip(labels, (0.0, 0.01, 0.1, 0.5)):
         rank, seen = min(n - 1, int(q * n)), 0
         for value, count in ordered:
             seen += count
@@ -353,18 +451,91 @@ def _scope(title: str, pairs: list[PairState], hours: float) -> list[str]:
     ]
 
 
-def report(r: Replay, pairs: list[PairState], elapsed_s: float) -> str:
-    if r.first_ms is None:
-        return f"no book events in {r.lines} lines"
+def _header(r: Replay, elapsed_s: float) -> tuple[float, list[str]]:
     hours = max((r.last_ms - r.first_ms) / 3_600_000, 1e-9)
-    is_updown: Callable[[PairState], bool] = lambda p: "updown" in p.market.slug
-    lines = [
+    return hours, [
         f"window (UTC, server time): {_utc(r.first_ms)} -> {_utc(r.last_ms)} ({hours:.2f} h)",
         f"lines: {r.lines}; book events: {r.events}; reconnect errors: {r.errors}; "
         f"replay {elapsed_s:.1f}s ({elapsed_s / max(r.lines, 1) * 1e6:.1f}s per million lines)",
         f"best_ask cross-check: {r.cross_mismatch} / {r.cross_checked} mismatched "
         f"({r.cross_mismatch / max(r.cross_checked, 1):.4%}); {r.stale_pruned} times the rebuilt ladder held asks "
         f"below the server best_ask and they were dropped",
+    ]
+
+
+def _event_scope(title: str, events: list[EventState], hours: float) -> list[str]:
+    sums = {side: Counter() for side in ("yes", "no")}
+    skipped: Counter = Counter()
+    for e in events:
+        for side in sums:
+            sums[side].update(e.sums[side])
+        skipped.update(e.incomplete)
+    observed = sum(e.last_eval_ms - e.first_eval_ms for e in events if e.first_eval_ms is not None)
+    eps = {k: [x for e in events for x in e.episodes if x.kind == k] for k in EVENT_KINDS}
+    sizes = sorted(len(e.event.markets) for e in events if e.evaluations)
+
+    def line(label: str, kind: str) -> str:
+        n = sum(x.evaluations for x in eps[kind])
+        evals = sum(sums[kind.split("_")[0]].values())
+        share = f"{sum(x.duration_ms for x in eps[kind]) / observed:.4%}" if observed else "n/a"
+        return f"{label}: {n} evaluations ({n / max(evals, 1):.4%}), {share} of event-time, {len(eps[kind])} episodes"
+
+    return [
+        f"== {title} ==",
+        f"events evaluated: {len(sizes)} (outcomes per event min/median/max: "
+        + (f"{sizes[0]}/{median(sizes):.0f}/{sizes[-1]})" if sizes else "n/a)"),
+        f"evaluations YES side: {sum(sums['yes'].values())} (skipped, a leg had no ask: {skipped['yes']}); "
+        f"NO side: {sum(sums['no'].values())} (skipped: {skipped['no']})",
+        f"sum YES asks: {_sum_quantiles(sums['yes'])}",
+        f"sum YES bids: {_sum_quantiles(sums['no'], descending=True)}  (= N - sum NO asks)",
+        line("buy-all-YES gross (sum YES asks < 1)", "yes_gross"),
+        line("buy-all-YES net > 0 after fees     ", "yes_net"),
+        line("buy-all-NO gross (sum YES bids > 1)", "no_gross"),
+        line("buy-all-NO net > 0 after fees      ", "no_net"),
+        *_episode_block("buy-all-YES gross", eps["yes_gross"], hours, "gross $ if first every episode (UPPER BOUND)"),
+        *_episode_block("buy-all-NO gross", eps["no_gross"], hours, "gross $ if first every episode (UPPER BOUND)"),
+        *_episode_block("buy-all-YES net", eps["yes_net"], hours, "net $ if first every episode (UPPER BOUND)"),
+        *_episode_block("buy-all-NO net", eps["no_net"], hours, "net $ if first every episode (UPPER BOUND)"),
+    ]
+
+
+def report_multi(r: Replay, groups: list[GroupState], elapsed_s: float) -> str:
+    events = [g for g in groups if isinstance(g, EventState)]
+    if r.first_ms is None or not events:
+        return f"no event book data in {r.lines} lines"
+    hours, lines = _header(r, elapsed_s)
+    exhaustive = [e for e in events if e.event.exhaustive]
+    other = [e for e in events if not e.event.exhaustive]
+    reasons = Counter(e.event.reason.split(":")[0] for e in other if e.evaluations)
+    if not reasons:
+        reasons["none recorded"] = 0
+    lines += [
+        *_event_scope("exhaustive events (sure arb if net > 0)", exhaustive, hours),
+        *_event_scope("NOT guaranteed: " + ", ".join(f"{k} x{v}" for k, v in reasons.items()), other, hours),
+    ]
+    n_of = {e.event.event_id: len(e.event.markets) for e in events}
+    for suffix in ("_net", "_gross"):
+        top = sorted(
+            (x for e in exhaustive for x in e.episodes if x.kind.endswith(suffix)),
+            key=lambda x: x.max_edge_usd, reverse=True,
+        )[:10]
+        lines.append(f"== top 10 {suffix[1:]} episodes, exhaustive events, by $ ==" + ("" if top else " (none)"))
+        lines.extend(
+            f"{_utc(x.start_ms)} {x.kind.split('_')[0]:>3} N={n_of[x.market_id]:<3} {x.duration_ms:8d} ms "
+            f"{x.max_shares:9,.1f} sets cost={x.min_sum:.3f} ${x.max_edge_per_share:.4f}/set "
+            f"${x.max_edge_usd:8,.2f}  {x.slug}"
+            for x in top
+        )
+    return "\n".join(lines)
+
+
+def report(r: Replay, groups: list[GroupState], elapsed_s: float) -> str:
+    pairs = [g for g in groups if isinstance(g, PairState)]
+    if r.first_ms is None:
+        return f"no book events in {r.lines} lines"
+    hours, lines = _header(r, elapsed_s)
+    is_updown: Callable[[PairState], bool] = lambda p: "updown" in p.market.slug
+    lines += [
         *_scope("all markets", pairs, hours),
         *_scope("crypto up/down only", [p for p in pairs if is_updown(p)], hours),
     ]
@@ -385,10 +556,13 @@ def main(argv: list[str] | None = None) -> None:
     sub = p.add_subparsers(dest="cmd", required=True)
     rp = sub.add_parser("report", help="binary-arb stats from recorded WebSocket files")
     rp.add_argument("--in", dest="in_dir", type=Path, default=Path("data/raw/polymarket_ws"))
+    mp = sub.add_parser("report-multi", help="multi-outcome (neg-risk event) bundle-arb stats")
+    mp.add_argument("--in", dest="in_dir", type=Path, default=Path("data/raw/polymarket_ws_multi"))
     args = p.parse_args(argv)
     started = time.monotonic()
-    r, pairs = replay(args.in_dir.glob("*.jsonl.gz"))
-    print(report(r, pairs, time.monotonic() - started))
+    r, groups = replay(args.in_dir.glob("*.jsonl.gz"))
+    render = report_multi if args.cmd == "report-multi" else report
+    print(render(r, groups, time.monotonic() - started))
 
 
 if __name__ == "__main__":

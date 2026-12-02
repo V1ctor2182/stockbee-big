@@ -113,3 +113,27 @@ def test_collected_lines_round_trip_through_the_report(tmp_path):
     assert len(results) == 1
     assert results[0].best_ask_sum == pytest.approx(0.95)
     assert results[0].gross_edge_usd == pytest.approx(10 * 0.05)
+
+
+def _gamma_event(augmented=False, placeholder_active=True):
+    def market(i, active=True):
+        return {
+            "conditionId": f"c{i}", "slug": f"o{i}", "groupItemTitle": f"o{i}", "active": active,
+            "closed": False, "archived": False, "negRisk": True, "enableOrderBook": True,
+            "acceptingOrders": True, "outcomes": '["Yes", "No"]', "clobTokenIds": f'["y{i}", "n{i}"]',
+        }
+    return {
+        "id": "e1", "slug": "s", "negRisk": True, "enableNegRisk": True, "negRiskAugmented": augmented,
+        "markets": [market(0), market(1), market(2), market(3, active=placeholder_active)],
+    }
+
+
+def test_only_a_complete_tradeable_non_augmented_neg_risk_event_counts_as_exhaustive():
+    from stockbee.prediction_markets.polymarket_api import parse_event
+
+    assert parse_event(_gamma_event()).exhaustive
+    augmented = parse_event(_gamma_event(augmented=True))
+    with_placeholder = parse_event(_gamma_event(placeholder_active=False))
+
+    assert not augmented.exhaustive and len(augmented.markets) == 4
+    assert not with_placeholder.exhaustive and len(with_placeholder.markets) == 3

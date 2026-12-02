@@ -75,31 +75,30 @@ class ArbResult:
         return self.net_edge_usd / self.net_shares if self.net_shares else 0.0
 
 
-def _walk(
-    yes: tuple[BookLevel, ...],
-    no: tuple[BookLevel, ...],
-    unit_edge: Callable[[float, float], float],
+def walk_bundle(
+    legs: list[tuple[BookLevel, ...]],
+    unit_edge: Callable[[list[float]], float],
 ) -> tuple[float, float]:
-    i = j = 0
-    left_yes = yes[0].size if yes else 0.0
-    left_no = no[0].size if no else 0.0
-    shares = edge = 0.0
-    while i < len(yes) and j < len(no):
-        per_pair = unit_edge(yes[i].price, no[j].price)
-        if per_pair <= 0:
+    if not legs or not all(legs):
+        return 0.0, 0.0
+    idx = [0] * len(legs)
+    left = [leg[0].size for leg in legs]
+    sets = edge = 0.0
+    while True:
+        per_set = unit_edge([leg[i].price for leg, i in zip(legs, idx)])
+        if per_set <= 0:
             break
-        q = min(left_yes, left_no)
-        shares += q
-        edge += q * per_pair
-        left_yes -= q
-        left_no -= q
-        if left_yes <= 0:
-            i += 1
-            left_yes = yes[i].size if i < len(yes) else 0.0
-        if left_no <= 0:
-            j += 1
-            left_no = no[j].size if j < len(no) else 0.0
-    return shares, edge
+        q = min(left)
+        sets += q
+        edge += q * per_set
+        for k, leg in enumerate(legs):
+            left[k] -= q
+            if left[k] <= 0:
+                idx[k] += 1
+                if idx[k] == len(leg):
+                    return sets, edge
+                left[k] = leg[idx[k]].size
+    return sets, edge
 
 
 def analyze_pair(pair: PairSnapshot, fee_model: FeeModel | None = None) -> ArbResult:
@@ -107,9 +106,9 @@ def analyze_pair(pair: PairSnapshot, fee_model: FeeModel | None = None) -> ArbRe
     yes, no = pair.yes.asks, pair.no.asks
     best_sum = yes[0].price + no[0].price if yes and no else None
 
-    gross_shares, gross_edge = _walk(yes, no, lambda py, pn: 1.0 - py - pn)
-    net_shares, net_edge = _walk(
-        yes, no, lambda py, pn: 1.0 - py - pn - fees.fee(py, 1.0) - fees.fee(pn, 1.0)
+    gross_shares, gross_edge = walk_bundle([yes, no], lambda p: 1.0 - sum(p))
+    net_shares, net_edge = walk_bundle(
+        [yes, no], lambda p: 1.0 - sum(p) - sum(fees.fee(x, 1.0) for x in p)
     )
     if net_shares < max(pair.yes.min_order_size, pair.no.min_order_size):
         net_shares, net_edge = 0.0, 0.0

@@ -7,6 +7,21 @@
   2026-12-01 listed asks worst first and dropped unknown token ids.
 - Limits, https://docs.polymarket.com/api-reference/rate-limits.md: CLOB
   ``/books`` 500 req / 10 s, Gamma ``/markets`` 300 req / 10 s.
+- Events: GET https://gamma-api.polymarket.com/events. Pages above 50 are
+  served gzip-only (live 2026-12-01), so pages here stay at 50.
+
+Multi-outcome events (read 2026-12-01):
+https://docs.polymarket.com/concepts/markets-events.md says a negative-risk
+group has exactly one market resolve Yes. https://docs.polymarket.com/concepts/negative-risk.md
+says standard neg risk needs the complete outcome set at creation, while
+augmented neg risk adds placeholder outcomes later and an "Other" whose
+definition changes, so a bundle over its named markets can miss the winner.
+Field names are from https://docs.polymarket.com/api-spec/gamma-openapi.yaml
+(``negRisk``, ``enableNegRisk``, ``negRiskOther``) plus ``negRiskAugmented``,
+which the spec omits but live events carry. An event counts as exhaustive only
+when it is neg risk, not augmented, under the 128-market page Gamma returned
+for the largest events, and every market is either tradeable or already
+resolved No.
 """
 
 from __future__ import annotations
@@ -75,6 +90,86 @@ class BinaryMarket:
             fee_model=FeeModel(rate=float(d["fee_rate"]), exponent=float(d["fee_exponent"])),
             volume_24h=float(d["volume_24h"]),
         )
+
+
+@dataclass(frozen=True)
+class OutcomeEvent:
+    event_id: str
+    slug: str
+    end_date: str
+    volume_24h: float
+    exhaustive: bool
+    reason: str
+    markets: tuple[BinaryMarket, ...]
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "event_id": self.event_id,
+            "slug": self.slug,
+            "end_date": self.end_date,
+            "volume_24h": self.volume_24h,
+            "exhaustive": self.exhaustive,
+            "reason": self.reason,
+            "markets": [m.to_json() for m in self.markets],
+        }
+
+    @classmethod
+    def from_json(cls, d: dict[str, Any]) -> OutcomeEvent:
+        return cls(
+            event_id=d["event_id"],
+            slug=d["slug"],
+            end_date=d["end_date"],
+            volume_24h=float(d["volume_24h"]),
+            exhaustive=bool(d["exhaustive"]),
+            reason=d["reason"],
+            markets=tuple(BinaryMarket.from_json(m) for m in d["markets"]),
+        )
+
+
+GAMMA_MAX_EVENT_MARKETS = 128
+
+
+def parse_event(raw: dict[str, Any]) -> OutcomeEvent | None:
+    if not raw.get("negRisk"):
+        return None
+    markets: list[BinaryMarket] = []
+    blockers: list[str] = []
+    for rm in raw.get("markets") or []:
+        title = str(rm.get("groupItemTitle") or rm.get("slug") or "?")
+        if rm.get("closed"):
+            try:
+                prices = [float(x) for x in _json_list(rm.get("outcomePrices"))]
+            except (TypeError, ValueError):
+                prices = []
+            if prices[:1] == [1.0]:
+                return None
+            if prices[:1] != [0.0] or rm.get("umaResolutionStatus") != "resolved":
+                blockers.append(f"closed unresolved: {title}")
+            continue
+        m = parse_market(rm) if rm.get("active") and not rm.get("archived") else None
+        if m is None or not rm.get("negRisk"):
+            blockers.append(f"not tradeable: {title}")
+        else:
+            markets.append(m)
+    if raw.get("negRiskAugmented"):
+        reason = "augmented neg risk"
+    elif not raw.get("enableNegRisk"):
+        reason = "enableNegRisk false"
+    elif len(raw.get("markets") or []) >= GAMMA_MAX_EVENT_MARKETS:
+        reason = "market list may be truncated"
+    elif blockers:
+        reason = "; ".join(blockers[:3])
+    else:
+        reason = ""
+    return OutcomeEvent(
+        event_id=str(raw.get("id", "")),
+        slug=str(raw.get("slug", "")),
+        end_date=str(raw.get("endDate", "")),
+        volume_24h=float(raw.get("volume24hr") or 0.0),
+        exhaustive=not reason,
+        reason=reason,
+        markets=tuple(markets),
+    )
 
 
 def parse_market(raw: dict[str, Any]) -> BinaryMarket | None:
@@ -201,6 +296,45 @@ def select_markets(n: int, now: datetime | None = None) -> list[BinaryMarket]:
         if len(chosen) >= n:
             break
         chosen.setdefault(m.market_id, m)
+    return list(chosen.values())
+
+
+def _gamma_events(params: dict[str, Any]) -> list[dict[str, Any]]:
+    req = Request(f"{GAMMA_API_BASE}/events?{urlencode(params)}", headers=_HEADERS)
+    data = _request_json(req)
+    return data if isinstance(data, list) else []
+
+
+def select_events(
+    n_events: int, max_markets: int, min_outcomes: int = 3, now: datetime | None = None
+) -> list[OutcomeEvent]:
+    now = now or datetime.now(timezone.utc)
+    base = {"limit": 50, "active": "true", "closed": "false"}
+    by_volume = [
+        raw for offset in range(0, 300, 50)
+        for raw in _gamma_events({**base, "offset": offset, "order": "volume24hr", "ascending": "false"})
+    ]
+    short = [
+        raw for offset in (0, 50, 100)
+        for raw in _gamma_events({
+            **base, "offset": offset, "order": "volume24hr", "ascending": "false",
+            "end_date_min": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "end_date_max": (now + timedelta(hours=36)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        })
+    ]
+    candidates = [
+        e for e in (parse_event(raw) for raw in short[:50] + by_volume + short[50:])
+        if e is not None and len(e.markets) >= min_outcomes
+    ]
+    chosen: dict[str, OutcomeEvent] = {}
+    n_markets = 0
+    for e in candidates:
+        if len(chosen) >= n_events:
+            break
+        if e.event_id in chosen or n_markets + len(e.markets) > max_markets:
+            continue
+        chosen[e.event_id] = e
+        n_markets += len(e.markets)
     return list(chosen.values())
 
 
