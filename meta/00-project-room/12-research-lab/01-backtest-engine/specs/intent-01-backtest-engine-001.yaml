@@ -1,0 +1,24 @@
+spec_id: "intent-01-backtest-engine-001"
+type: intent
+state: active
+intent:
+  summary: "统一回测引擎 + 绩效指标"
+  detail: |
+    src/stockbee/research/backtest.py 和 metrics.py：向量化、按 bar 结算的回测引擎。
+    引擎内部 shift(1) 防未来函数；手续费和滑点必须为正；periods_per_year 年化（美股 252，加密和预测市场 365）。
+    测试：tests/research/test_backtest.py。
+constraints: []
+indexing:
+  type: intent
+  priority: high
+  layer: feature
+  domain: "quantitative-trading"
+  tags: ["backtest", "metrics"]
+provenance:
+  source_type: implementation_verified
+  confidence: 1.0
+  source_ref: "https://github.com/V1ctor2182/stockbee-big/issues/36"
+relations: []
+anchors:
+  - { file: "src/stockbee/research/backtest.py", type: implementation }
+  - { file: "src/stockbee/research/metrics.py", type: implementation }

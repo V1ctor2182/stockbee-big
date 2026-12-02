@@ -9,7 +9,7 @@ echo "Setting up StockBEE dev environment..."
 # ---------------------------------------------------------------
 # 1. 链接共享 skills 到 .claude/skills
 #    (Claude Code 从 .claude/skills 加载项目级 skills;
-#     .claude/ 在 .gitignore 里,所以 symlink 每次 clone 后重建)
+#     .claude/skills 在 .gitignore 里,所以 symlink 每次 clone 后重建)
 # ---------------------------------------------------------------
 mkdir -p .claude
 if [ -L .claude/skills ]; then

@@ -1,0 +1,23 @@
+spec_id: "intent-12-research-lab-001"
+type: intent
+state: draft
+intent:
+  summary: "研究实验室：回测引擎 + 风控层 + Agent 研究循环"
+  detail: |
+    quant-lab 多 Agent 量化研究框架并入 stockbee，复用 stockbee 数据层。
+    统一回测引擎 + 硬性风控层 + Claude Code Agent 循环（调度、研究、数据、审核），
+    把策略从想法推进到纸面交易。第一个策略是 Polymarket 二元套利（YES+NO 最优卖价之和 < $1）。
+    任何代码不下单、不接触私钥或资金。
+constraints: []
+indexing:
+  type: intent
+  priority: high
+  layer: epic
+  domain: "quantitative-trading"
+  tags: ["research", "backtest", "agents"]
+provenance:
+  source_type: issue_extraction
+  confidence: 0.8
+  source_ref: "https://github.com/V1ctor2182/stockbee-big/issues/36"
+relations: []
+anchors: []

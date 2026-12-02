@@ -1,0 +1,9 @@
+progress:
+  completion: 1.0
+  milestones:
+    - id: "m1-风控层"
+      name: "风控层 + 测试"
+      status: completed
+      completed_at: "2026-12-01"
+  commits:
+    - { date: "2026-12-01", hash: "317aa5b", message: "feat: port backtest engine, metrics, and risk layer" }

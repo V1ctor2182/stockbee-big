@@ -1,0 +1,10 @@
+progress:
+  completion: 1.0
+  milestones:
+    - id: "m1-工坊与-Agent"
+      name: "工坊 + Agent + 权限规则"
+      status: completed
+      completed_at: "2026-12-01"
+  commits:
+    - { date: "2026-12-01", hash: "0e96fac", message: "feat: add research workshop (board, journal, templates, demo)" }
+    - { date: "2026-12-01", hash: "af7cead", message: "feat: add research agents, commands, and risk deny rules" }

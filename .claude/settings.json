@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "deny": [
+      "Edit(src/stockbee/research/risk.py)",
+      "Edit(tests/research/test_risk.py)",
+      "Read(.env)",
+      "Read(.env.*)"
+    ]
+  }
+}

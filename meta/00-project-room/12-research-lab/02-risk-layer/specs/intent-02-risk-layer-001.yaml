@@ -1,0 +1,23 @@
+spec_id: "intent-02-risk-layer-001"
+type: intent
+state: active
+intent:
+  summary: "硬性风控层，只能由负责人修改"
+  detail: |
+    src/stockbee/research/risk.py：RiskLimits、clip_weights（回测）、RiskGuard（纸面交易和实盘）。
+    回测、纸面交易和实盘用同一套限制。Agent 不能编辑它（.claude/settings.json deny 规则）。
+    测试：tests/research/test_risk.py。
+constraints: []
+indexing:
+  type: intent
+  priority: high
+  layer: feature
+  domain: "quantitative-trading"
+  tags: ["risk"]
+provenance:
+  source_type: implementation_verified
+  confidence: 1.0
+  source_ref: "https://github.com/V1ctor2182/stockbee-big/issues/36"
+relations: []
+anchors:
+  - { file: "src/stockbee/research/risk.py", type: implementation }
