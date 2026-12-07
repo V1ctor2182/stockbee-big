@@ -8,7 +8,27 @@
 - Limits, https://docs.polymarket.com/api-reference/rate-limits.md: CLOB
   ``/books`` 500 req / 10 s, Gamma ``/markets`` 300 req / 10 s.
 - Events: GET https://gamma-api.polymarket.com/events. Pages above 50 are
-  served gzip-only (live 2026-12-01), so pages here stay at 50.
+  served gzip-only (live 2026-12-01), so pages here stay at 50. Offsets past
+  ~5,000 return 422, so deep listings use ``/events/keyset`` and its
+  ``next_cursor``.
+
+History, all public and read-only (checked live 2026-12-07):
+
+- Prices: GET https://clob.polymarket.com/prices-history with ``market`` (a
+  token id), ``startTs``/``endTs`` at most 15 days apart and ``fidelity`` in
+  minutes. It served 1-minute points for January 2023 and January 2024, while
+  the Data API v2 copy documents 1-minute data for only 7 days back.
+  ``interval=max`` returns nothing below 1-day fidelity.
+- Trades: GET https://data-api.polymarket.com/v2/trades with ``condition``,
+  cursor paged, newest first, each fill once on its taker side. Every page
+  must repeat ``condition``: a bare ``cursor`` answers an empty page. Data API v1
+  (``/trades`` with ``offset``) answers 410 since 2026-11-02. Per the v2
+  OpenAPI spec a market's feed covers a fixed three-year window, so fills
+  before about December 2023 come back empty: a May 2023 market returned none.
+- Limits: CLOB ``/prices-history`` 1,000 req / 10 s, Data API ``/v2/trades``
+  300 req / 10 s.
+- Region: https://polymarket.com/api/geoblock answers ``blocked: true`` from
+  a US address. That gates trading only: every read above worked from New York.
 
 Multi-outcome events (read 2026-12-01):
 https://docs.polymarket.com/concepts/markets-events.md says a negative-risk
@@ -49,7 +69,12 @@ logger = logging.getLogger(__name__)
 
 GAMMA_API_BASE = "https://gamma-api.polymarket.com"
 CLOB_API_BASE = "https://clob.polymarket.com"
+DATA_API_BASE = "https://data-api.polymarket.com"
 BOOKS_BATCH = 100
+PRICE_WINDOW_S = 14 * 86400
+PRICE_FIDELITIES_MIN = (1, 60, 1440)
+TRADES_PAGE = 1000
+MIN_REQUEST_GAP_S = 0.05
 _HEADERS = {"Accept": "application/json", "User-Agent": "StockBEE/1.0"}
 _RETRY_DELAYS_S = (0.5, 1.0, 2.0, 4.0)
 
@@ -260,6 +285,150 @@ def _request_json(req: Request) -> Any:
                 raise
         logger.warning("Polymarket request retry %d on %s", attempt + 1, req.full_url.split("?")[0])
         time.sleep(delay)
+
+
+_last_request_at = 0.0
+
+
+def get(url: str, params: dict[str, Any]) -> Any:
+    global _last_request_at
+    time.sleep(max(0.0, _last_request_at + MIN_REQUEST_GAP_S - time.monotonic()))
+    _last_request_at = time.monotonic()
+    query = urlencode({k: v for k, v in params.items() if v is not None})
+    return _request_json(Request(f"{url}?{query}", headers=_HEADERS))
+
+
+def events_since(
+    since: datetime, slugs: list[str] | None = None, tag: str | None = None
+) -> list[dict[str, Any]]:
+    """Events, open and closed, ending on or after ``since``, with their markets."""
+    params: dict[str, Any] = {
+        "limit": 50, "tag_slug": tag, "end_date_min": since.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    if slugs:
+        return [e for s in slugs for e in get(f"{GAMMA_API_BASE}/events", {"slug": s})]
+    found: list[dict[str, Any]] = []
+    while True:
+        page = get(f"{GAMMA_API_BASE}/events/keyset", params)
+        found.extend(page.get("events") or [])
+        if not page.get("next_cursor") or not page.get("events"):
+            return found
+        params = {**params, "after_cursor": page["next_cursor"]}
+
+
+@dataclass(frozen=True)
+class HistoryMarket:
+    condition_id: str
+    question: str
+    slug: str
+    event_slug: str
+    outcomes: tuple[str, ...]
+    token_ids: tuple[str, ...]
+    start: datetime
+    end: datetime
+    closed: bool
+    outcome_prices: tuple[str, ...]
+    volume: float
+    neg_risk: bool
+    version: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "condition_id": self.condition_id,
+            "question": self.question,
+            "slug": self.slug,
+            "event_slug": self.event_slug,
+            "outcomes": list(self.outcomes),
+            "token_ids": list(self.token_ids),
+            "start": self.start.isoformat(),
+            "end": self.end.isoformat(),
+            "closed": self.closed,
+            "outcome_prices": list(self.outcome_prices),
+            "volume": self.volume,
+            "neg_risk": self.neg_risk,
+            "version": self.version,
+        }
+
+
+def history_market(raw: dict[str, Any], event_slug: str) -> HistoryMarket | None:
+    """A Gamma market as backfill needs it; None when it never traded on the CLOB."""
+    try:
+        token_ids = tuple(str(t) for t in _json_list(raw["clobTokenIds"]))
+        outcomes = tuple(str(o) for o in _json_list(raw["outcomes"]))
+        start = _parse_gamma_ts(raw.get("startDate") or raw["createdAt"])
+        end = _parse_gamma_ts(raw.get("closedTime") or raw["endDate"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not token_ids or len(token_ids) != len(outcomes):
+        return None
+    try:
+        prices = tuple(str(p) for p in _json_list(raw.get("outcomePrices") or "[]"))
+    except ValueError:
+        prices = ()
+    return HistoryMarket(
+        condition_id=str(raw["conditionId"]),
+        question=str(raw.get("question", "")),
+        slug=str(raw.get("slug", "")),
+        event_slug=event_slug,
+        outcomes=outcomes,
+        token_ids=token_ids,
+        start=start,
+        end=end,
+        closed=bool(raw.get("closed")),
+        outcome_prices=prices,
+        volume=float(raw.get("volumeNum") or raw.get("volume") or 0.0),
+        neg_risk=bool(raw.get("negRisk")),
+        version=str(raw.get("version") or "v1"),
+    )
+
+
+def _parse_gamma_ts(s: str) -> datetime:
+    """Gamma mixes ``2024-11-05T12:00:00Z`` with ``2024-11-06 15:17:41+00``."""
+    s = s.strip().replace(" ", "T").replace("Z", "+00:00")
+    if s[-3] in "+-":
+        s += ":00"
+    ts = datetime.fromisoformat(s)
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
+def price_history(
+    token_id: str, start: datetime, end: datetime, fidelity_min: int
+) -> list[dict[str, Any]]:
+    """``{t, p}`` points in [start, end], fetched in 14-day windows, deduplicated on ``t``."""
+    if fidelity_min not in PRICE_FIDELITIES_MIN:
+        raise ValueError(f"fidelity must be one of {PRICE_FIDELITIES_MIN}, got {fidelity_min}")
+    lo, hi = int(start.timestamp()), int(end.timestamp())
+    found: dict[int, dict[str, Any]] = {}
+    while lo < hi:
+        b = min(lo + PRICE_WINDOW_S, hi)
+        page = get(f"{CLOB_API_BASE}/prices-history", {
+            "market": token_id, "startTs": lo, "endTs": b, "fidelity": fidelity_min,
+        })
+        for point in page.get("history") or []:
+            found[int(point["t"])] = point
+        lo = b
+    return [found[t] for t in sorted(found)]
+
+
+_TRADE_FIELDS = (
+    "timestamp", "token_id", "outcome", "outcome_index", "side", "price", "size",
+    "proxy_wallet", "transaction_hash",
+)
+
+
+def trades(condition_id: str) -> list[dict[str, Any]]:
+    """Every fill the Data API serves for a market, oldest first, profile fields dropped."""
+    params: dict[str, Any] = {"condition": condition_id, "limit": TRADES_PAGE}
+    rows: list[dict[str, Any]] = []
+    while True:
+        page = get(f"{DATA_API_BASE}/v2/trades", params)
+        rows.extend({k: r.get(k) for k in _TRADE_FIELDS} for r in page.get("data") or [])
+        cursor = (page.get("pagination") or {}).get("next_cursor")
+        if not cursor:
+            break
+        params = {"condition": condition_id, "cursor": cursor}
+    rows.reverse()
+    return rows
 
 
 def _gamma_markets(params: dict[str, Any]) -> list[dict[str, Any]]:
