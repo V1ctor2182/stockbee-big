@@ -30,3 +30,12 @@
 - 采集器：`kalshi_collect.py books --series <S...> --interval 5 --duration <分钟>`
 - 字段：`polled_at`（UTC）、`latency_ms`、`ticker`、`yes` / `no`：买单档位 `[价格美元, 张数]`，最优价在最后。YES 卖价 = 1 − NO 买价。
 - 已知缺口：轮询有间隔，两次之间的变化看不到。WebSocket 推送需要 Kalshi API key，没接。
+
+## nba_stats (raw layer, `data/raw/nba_stats/`, S3 `research/nba_stats/`)
+
+- Source: stats.nba.com through `nba_api`. No account or key. It times out from the EC2 box (checked 2026-12-15), so the daily job runs on Victor's Mac.
+- Collector: `src/stockbee/sports/nba_stats.py` (`--current-only` refreshes only the current season)
+- Deployment: `BUCKET=<bucket> bash deploy/mac/install.sh` installs a LaunchAgent that runs at 06:00 local time. Log: `~/Library/Logs/quant-nba-stats.log`. A line with `FAILED AWS_LOGIN_EXPIRED` means `aws login` is needed.
+- `gamelogs/<season>_<regular|playoffs>.csv.gz`: one row per player per game.
+- `per_game/` and `totals/`: one row per player per season, from 1996-97 on.
+- Each run overwrites the current season's files. Finished seasons are not touched.
