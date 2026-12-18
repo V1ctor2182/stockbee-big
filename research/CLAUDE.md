@@ -16,7 +16,7 @@
 
 碰到下面任何一条就停下来告诉负责人，因为这几件事做错了收不回来。
 
-- 不改 `src/stockbee/research/risk.py` 和 `tests/research/test_risk.py`（`.claude/settings.json` 的 deny 规则拦截）。
-- 不读取、生成或保存私钥、助记词、带提币权限的 API Key（deny 规则拦截读 `.env`）。
+- 不改 `src/stockbee/research/risk.py` 和 `tests/research/test_risk.py`（`.claude/settings.json` 的 deny 规则挡住了编辑工具，但 Bash 仍能绕过）。
+- 不读取、生成或保存私钥、助记词、带提币权限的 API Key（deny 规则只挡读 `.env`）。
 - 不连接真实下单接口，除非看板上该策略状态为 `live-small`，且负责人在 journal 里留了批准记录。
-- 不删除 `data/raw/` 下的原始数据（deny 规则拦截 `rm -rf data/raw`），清洗出错时要能从原始数据重来。
+- 不删除 `data/raw/` 下的原始数据（deny 规则只挡 `rm -rf data/raw` 这一种写法），清洗出错时要能从原始数据重来。
