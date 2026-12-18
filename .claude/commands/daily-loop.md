@@ -2,8 +2,15 @@
 description: 跑一轮每日研究循环：读看板、并行派活、汇总汇报
 ---
 
-按 `research/CLAUDE.md` 的调度职责跑一轮：
-1. 读看板和最近的 journal。
-2. 为每个处于 research / backtest / review 阶段的策略并行派对应的子 Agent；有数据需求的转给 data-engineer。
-3. 等子 Agent 返回后更新看板。
-4. 按 research/CLAUDE.md 规定的汇报格式给我一份汇报，最后列出需要我决定的事。
+跑一轮调度（路径相对仓库根目录）：
+
+1. 读 `research/board/BOARD.md` 和 `research/journal/` 最近 5 条，搞清楚每个策略在哪个阶段、卡在哪里。
+2. 把工作拆成互不依赖的任务，并行派给子 Agent：
+   - 策略研究、回测、写报告 → `researcher`，一个策略一个实例
+   - 新数据源、采集器、数据清洗 → `data-engineer`
+   - 回测进入 review 阶段 → `reviewer`，不能由写这个策略的 researcher 自审
+3. 子 Agent 返回后：更新看板，确认 journal 已写，再决定下一轮。
+4. 结束时给负责人一份汇报，格式固定：
+   - 今日推进：每个策略一行（阶段变化 + 关键数字）
+   - 需要负责人决定的事（批准纸面交易 / 实盘 / 资金 / 新数据源费用）
+   - 被杀掉的策略及原因
